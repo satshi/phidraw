@@ -1,0 +1,12 @@
+[package]
+name = "phidraw-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lightweight WebAssembly bridge for PhiDraw"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+phidraw-core = { path = "../phidraw-core" }

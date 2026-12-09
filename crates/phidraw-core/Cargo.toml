@@ -1,0 +1,9 @@
+[package]
+name = "phidraw-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core vector scene graph, physics/math primitives, snapping, and round-trip SVG engine for PhiDraw"
+
+[dependencies]
+phidraw-math = { path = "../phidraw-math" }

@@ -1,0 +1,8 @@
+[package]
+name = "phidraw-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight zero-dependency LaTeX math and mixed rich-text layout engine for PhiDraw"
+
+[dependencies]

@@ -1,0 +1,462 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomClass {
+    Ord,
+    Op,
+    Bin,
+    Rel,
+    Open,
+    Close,
+    Punct,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LargeOpKind {
+    Sum,
+    Prod,
+    Coprod,
+    Int,
+    Iint,
+    Iiint,
+    Oint,
+    BigCup,
+    BigCap,
+    BigOplus,
+    BigOtimes,
+}
+
+#[derive(Clone, Debug)]
+pub struct SymbolInfo {
+    pub text: &'static str,
+    pub class: AtomClass,
+    pub italic: bool,
+}
+
+pub fn lookup_large_op(cmd: &str) -> Option<(LargeOpKind, bool)> {
+    // bool = limits above/below in DisplayStyle by default
+    match cmd {
+        "sum" => Some((LargeOpKind::Sum, true)),
+        "prod" => Some((LargeOpKind::Prod, true)),
+        "coprod" => Some((LargeOpKind::Coprod, true)),
+        "bigcup" => Some((LargeOpKind::BigCup, true)),
+        "bigcap" => Some((LargeOpKind::BigCap, true)),
+        "bigoplus" => Some((LargeOpKind::BigOplus, true)),
+        "bigotimes" => Some((LargeOpKind::BigOtimes, true)),
+        "int" => Some((LargeOpKind::Int, false)),
+        "iint" => Some((LargeOpKind::Iint, false)),
+        "iiint" => Some((LargeOpKind::Iiint, false)),
+        "oint" => Some((LargeOpKind::Oint, false)),
+        _ => None,
+    }
+}
+
+pub fn lookup_function_op(cmd: &str) -> Option<(&'static str, bool)> {
+    // (display label, default limits above/below in display style)
+    match cmd {
+        "lim" => Some(("lim", true)),
+        "limsup" => Some(("lim sup", true)),
+        "liminf" => Some(("lim inf", true)),
+        "sup" => Some(("sup", true)),
+        "inf" => Some(("inf", true)),
+        "max" => Some(("max", true)),
+        "min" => Some(("min", true)),
+        "det" => Some(("det", true)),
+        "Pr" => Some(("Pr", true)),
+        "gcd" => Some(("gcd", true)),
+        "sin" => Some(("sin", false)),
+        "cos" => Some(("cos", false)),
+        "tan" => Some(("tan", false)),
+        "cot" => Some(("cot", false)),
+        "sec" => Some(("sec", false)),
+        "csc" => Some(("csc", false)),
+        "arcsin" => Some(("arcsin", false)),
+        "arccos" => Some(("arccos", false)),
+        "arctan" => Some(("arctan", false)),
+        "sinh" => Some(("sinh", false)),
+        "cosh" => Some(("cosh", false)),
+        "tanh" => Some(("tanh", false)),
+        "coth" => Some(("coth", false)),
+        "exp" => Some(("exp", false)),
+        "ln" => Some(("ln", false)),
+        "log" => Some(("log", false)),
+        "lg" => Some(("lg", false)),
+        "arg" => Some(("arg", false)),
+        "deg" => Some(("deg", false)),
+        "dim" => Some(("dim", false)),
+        "ker" => Some(("ker", false)),
+        "hom" => Some(("hom", false)),
+        "Hom" => Some(("Hom", false)),
+        "Ext" => Some(("Ext", false)),
+        "Tor" => Some(("Tor", false)),
+        "Gal" => Some(("Gal", false)),
+        "Sym" => Some(("Sym", false)),
+        "Ad" => Some(("Ad", false)),
+        "ad" => Some(("ad", false)),
+        "id" => Some(("id", false)),
+        "supp" => Some(("supp", false)),
+        "codim" => Some(("codim", false)),
+        "End" => Some(("End", false)),
+        "Aut" => Some(("Aut", false)),
+        "Ker" => Some(("Ker", false)),
+        "Im" => Some(("Im", false)),
+        "Re" => Some(("Re", false)),
+        "Tr" | "tr" => Some(("Tr", false)),
+        "Res" => Some(("Res", false)),
+        "Spec" => Some(("Spec", false)),
+        "rank" => Some(("rank", false)),
+        "diag" => Some(("diag", false)),
+        "sgn" => Some(("sgn", false)),
+        _ => None,
+    }
+}
+
+pub fn lookup_symbol(cmd: &str) -> Option<SymbolInfo> {
+    use AtomClass::*;
+    let (text, class, italic) = match cmd {
+        // Lowercase Greek (italic in TeX math)
+        "alpha" => ("α", Ord, true),
+        "beta" => ("β", Ord, true),
+        "gamma" => ("γ", Ord, true),
+        "delta" => ("δ", Ord, true),
+        "epsilon" => ("ϵ", Ord, true),
+        "varepsilon" => ("ε", Ord, true),
+        "zeta" => ("ζ", Ord, true),
+        "eta" => ("η", Ord, true),
+        "theta" => ("θ", Ord, true),
+        "vartheta" => ("ϑ", Ord, true),
+        "iota" => ("ι", Ord, true),
+        "kappa" => ("κ", Ord, true),
+        "lambda" => ("λ", Ord, true),
+        "mu" => ("μ", Ord, true),
+        "nu" => ("ν", Ord, true),
+        "xi" => ("ξ", Ord, true),
+        "pi" => ("π", Ord, true),
+        "varpi" => ("ϖ", Ord, true),
+        "rho" => ("ρ", Ord, true),
+        "varrho" => ("ϱ", Ord, true),
+        "sigma" => ("σ", Ord, true),
+        "varsigma" => ("ς", Ord, true),
+        "tau" => ("τ", Ord, true),
+        "upsilon" => ("υ", Ord, true),
+        "phi" => ("ϕ", Ord, true),
+        "varphi" => ("φ", Ord, true),
+        "chi" => ("χ", Ord, true),
+        "psi" => ("ψ", Ord, true),
+        "omega" => ("ω", Ord, true),
+
+        // Uppercase Greek (upright in TeX math)
+        "Gamma" => ("Γ", Ord, false),
+        "Delta" => ("Δ", Ord, false),
+        "Theta" => ("Θ", Ord, false),
+        "Lambda" => ("Λ", Ord, false),
+        "Xi" => ("Ξ", Ord, false),
+        "Pi" => ("Π", Ord, false),
+        "Sigma" => ("Σ", Ord, false),
+        "Upsilon" => ("Υ", Ord, false),
+        "Phi" => ("Φ", Ord, false),
+        "Psi" => ("Ψ", Ord, false),
+        "Omega" => ("Ω", Ord, false),
+
+        // Physics & math constants / ordinaries
+        "hbar" => ("ℏ", Ord, true),
+        "ell" => ("ℓ", Ord, true),
+        "wp" => ("℘", Ord, true),
+        "aleph" => ("ℵ", Ord, false),
+        "beth" => ("ℶ", Ord, false),
+        "partial" => ("∂", Ord, false),
+        "nabla" => ("∇", Ord, false),
+        "infty" => ("∞", Ord, false),
+        "emptyset" | "varnothing" => ("∅", Ord, false),
+        "forall" => ("∀", Ord, false),
+        "exists" => ("∃", Ord, false),
+        "nexists" => ("∄", Ord, false),
+        "neg" | "lnot" => ("¬", Ord, false),
+        "angle" => ("∠", Ord, false),
+        "triangle" => ("△", Ord, false),
+        "Box" | "square" | "dalembert" => ("□", Ord, false),
+        "eth" => ("ð", Ord, true),
+        "blacksquare" | "qed" => ("■", Ord, false),
+        "prime" => ("′", Ord, false),
+        "degree" => ("°", Ord, false),
+        "dagger" => ("†", Bin, false),
+        "ddagger" => ("‡", Bin, false),
+        "dots" | "ldots" => ("…", Punct, false),
+        "cdots" => ("⋯", Ord, false),
+        "vdots" => ("⋮", Ord, false),
+        "ddots" => ("⋱", Ord, false),
+
+        // Binary operators
+        "pm" => ("±", Bin, false),
+        "mp" => ("∓", Bin, false),
+        "times" => ("×", Bin, false),
+        "cdot" => ("⋅", Bin, false),
+        "div" => ("÷", Bin, false),
+        "ast" => ("∗", Bin, false),
+        "star" => ("⋆", Bin, false),
+        "circ" => ("∘", Bin, false),
+        "bullet" => ("∙", Bin, false),
+        "oplus" => ("⊕", Bin, false),
+        "ominus" => ("⊖", Bin, false),
+        "otimes" => ("⊗", Bin, false),
+        "odot" => ("⊙", Bin, false),
+        "cup" => ("∪", Bin, false),
+        "cap" => ("∩", Bin, false),
+        "setminus" => ("∖", Bin, false),
+        "wedge" | "land" => ("∧", Bin, false),
+        "vee" | "lor" => ("∨", Bin, false),
+        "amalg" => ("⨿", Bin, false),
+        "sqcup" => ("⊔", Bin, false),
+        "sqcap" => ("⊓", Bin, false),
+        "ltimes" => ("⋉", Bin, false),
+        "rtimes" => ("⋊", Bin, false),
+        "triangleleft" => ("⊲", Rel, false),
+        "triangleright" => ("⊳", Rel, false),
+        "subsetneq" => ("⊊", Rel, false),
+        "supsetneq" => ("⊋", Rel, false),
+        "ncong" => ("≇", Rel, false),
+
+        // Relations & Arrows
+        "leq" | "le" => ("≤", Rel, false),
+        "geq" | "ge" => ("≥", Rel, false),
+        "neq" | "ne" => ("≠", Rel, false),
+        "approx" => ("≈", Rel, false),
+        "equiv" => ("≡", Rel, false),
+        "sim" => ("∼", Rel, false),
+        "simeq" => ("≃", Rel, false),
+        "cong" => ("≅", Rel, false),
+        "propto" => ("∝", Rel, false),
+        "ll" => ("≪", Rel, false),
+        "gg" => ("≫", Rel, false),
+        "prec" => ("≺", Rel, false),
+        "succ" => ("≻", Rel, false),
+        "perp" => ("⊥", Rel, false),
+        "parallel" => ("∥", Rel, false),
+        "mid" => ("∣", Rel, false),
+        "in" => ("∈", Rel, false),
+        "notin" => ("∉", Rel, false),
+        "ni" => ("∋", Rel, false),
+        "subset" => ("⊂", Rel, false),
+        "subseteq" => ("⊆", Rel, false),
+        "supset" => ("⊃", Rel, false),
+        "supseteq" => ("⊇", Rel, false),
+        "vdash" => ("⊢", Rel, false),
+        "models" => ("⊨", Rel, false),
+        "to" | "rightarrow" => ("→", Rel, false),
+        "leftarrow" | "gets" => ("←", Rel, false),
+        "leftrightarrow" => ("↔", Rel, false),
+        "Rightarrow" | "implies" => ("⇒", Rel, false),
+        "Leftarrow" => ("⇐", Rel, false),
+        "Leftrightarrow" | "iff" => ("⇔", Rel, false),
+        "mapsto" => ("↦", Rel, false),
+        "hookrightarrow" => ("↪", Rel, false),
+        "twoheadrightarrow" => ("↠", Rel, false),
+        "longrightarrow" => ("⟶", Rel, false),
+        "longleftarrow" => ("⟵", Rel, false),
+        "Longrightarrow" => ("⟹", Rel, false),
+        "Longleftrightarrow" => ("⟺", Rel, false),
+        "longmapsto" => ("⟼", Rel, false),
+        "uparrow" => ("↑", Rel, false),
+        "downarrow" => ("↓", Rel, false),
+        "updownarrow" => ("↕", Rel, false),
+        "nearrow" => ("↗", Rel, false),
+        "searrow" => ("↘", Rel, false),
+
+        // Delimiters when used without \left / \right
+        "langle" => ("⟨", Open, false),
+        "rangle" => ("⟩", Close, false),
+        "lceil" => ("⌈", Open, false),
+        "rceil" => ("⌉", Close, false),
+        "lfloor" => ("⌊", Open, false),
+        "rfloor" => ("⌋", Close, false),
+        "{" => ("{", Open, false),
+        "}" => ("}", Close, false),
+        "|" | "Vert" => ("‖", Ord, false),
+        "vert" => ("|", Ord, false),
+        "%" => ("%", Ord, false),
+        "$" => ("$", Ord, false),
+        "&" => ("&", Ord, false),
+        "#" => ("#", Ord, false),
+        "_" => ("_", Ord, false),
+        _ => return None,
+    };
+    Some(SymbolInfo {
+        text,
+        class,
+        italic,
+    })
+}
+
+pub fn to_blackboard_bold(ch: char) -> String {
+    match ch {
+        'A' => "𝔸",
+        'B' => "𝔹",
+        'C' => "ℂ",
+        'D' => "𝔻",
+        'E' => "𝔼",
+        'F' => "𝔽",
+        'G' => "𝔾",
+        'H' => "ℍ",
+        'I' => "𝕀",
+        'J' => "𝕁",
+        'K' => "𝕂",
+        'L' => "𝕃",
+        'M' => "𝕄",
+        'N' => "ℕ",
+        'O' => "𝕆",
+        'P' => "ℙ",
+        'Q' => "ℚ",
+        'R' => "ℝ",
+        'S' => "𝕊",
+        'T' => "𝕋",
+        'U' => "𝕌",
+        'V' => "𝕍",
+        'W' => "𝕎",
+        'X' => "𝕏",
+        'Y' => "𝕐",
+        'Z' => "ℤ",
+        '1' => "𝟙",
+        _ => return ch.to_string(),
+    }
+    .to_string()
+}
+
+pub fn to_calligraphic(ch: char) -> String {
+    match ch {
+        'A' => "𝒜",
+        'B' => "ℬ",
+        'C' => "𝒞",
+        'D' => "𝒟",
+        'E' => "ℰ",
+        'F' => "ℱ",
+        'G' => "𝒢",
+        'H' => "ℋ",
+        'I' => "ℐ",
+        'J' => "𝒥",
+        'K' => "𝒦",
+        'L' => "ℒ",
+        'M' => "ℳ",
+        'N' => "𝒩",
+        'O' => "𝒪",
+        'P' => "𝒫",
+        'Q' => "𝒬",
+        'R' => "ℛ",
+        'S' => "𝒮",
+        'T' => "𝒯",
+        'U' => "𝒰",
+        'V' => "𝒱",
+        'W' => "𝒲",
+        'X' => "𝒳",
+        'Y' => "𝒴",
+        'Z' => "𝒵",
+        _ => return ch.to_string(),
+    }
+    .to_string()
+}
+
+pub fn to_fraktur(ch: char) -> String {
+    match ch {
+        'A' => "𝔄",
+        'B' => "𝔅",
+        'C' => "ℭ",
+        'D' => "𝔇",
+        'E' => "𝔈",
+        'F' => "𝔉",
+        'G' => "𝔊",
+        'H' => "ℌ",
+        'I' => "ℑ",
+        'J' => "𝔍",
+        'K' => "𝔎",
+        'L' => "𝔏",
+        'M' => "𝔐",
+        'N' => "𝔑",
+        'O' => "𝔒",
+        'P' => "𝔓",
+        'Q' => "𝔔",
+        'R' => "ℜ",
+        'S' => "𝔖",
+        'T' => "𝔗",
+        'U' => "𝔘",
+        'V' => "𝔙",
+        'W' => "𝔚",
+        'X' => "𝔛",
+        'Y' => "𝔜",
+        'Z' => "ℨ",
+        'a' => "𝔞",
+        'b' => "𝔟",
+        'c' => "𝔠",
+        'd' => "𝔡",
+        'e' => "𝔢",
+        'f' => "𝔣",
+        'g' => "𝔤",
+        'h' => "𝔥",
+        'i' => "𝔦",
+        'j' => "𝔧",
+        'k' => "𝔨",
+        'l' => "𝔩",
+        'm' => "𝔪",
+        'n' => "𝔫",
+        'o' => "𝔬",
+        'p' => "𝔭",
+        'q' => "𝔮",
+        'r' => "𝔯",
+        's' => "𝔰",
+        't' => "𝔱",
+        'u' => "𝔲",
+        'v' => "𝔳",
+        'w' => "𝔴",
+        'x' => "𝔵",
+        'y' => "𝔶",
+        'z' => "𝔷",
+        _ => return ch.to_string(),
+    }
+    .to_string()
+}
+
+/// Approximate character width in em units and italic correction (ic) for TeX-style math metrics.
+pub fn char_metrics(ch: char, italic: bool) -> (f32, f32) {
+    if ch.is_ascii_digit() {
+        return (0.52, 0.0);
+    }
+    if ch.is_ascii_alphabetic() {
+        let w = match ch {
+            'i' | 'j' | 'l' | 't' => 0.34,
+            'f' | 'r' => 0.42,
+            'm' | 'w' => 0.80,
+            'I' | 'J' => 0.42,
+            'M' | 'W' => 0.88,
+            c if c.is_ascii_uppercase() => 0.68,
+            _ => 0.53,
+        };
+        let ic = if italic {
+            match ch {
+                'f' | 'V' | 'W' | 'T' | 'Y' | 'F' | 'H' | 'N' => 0.11,
+                c if c.is_ascii_uppercase() => 0.07,
+                _ => 0.045,
+            }
+        } else {
+            0.0
+        };
+        return (w, ic);
+    }
+    // CJK & fullwidth characters
+    let code = ch as u32;
+    if (0x3000..=0x9FFF).contains(&code)
+        || (0xF900..=0xFAFF).contains(&code)
+        || (0xFF00..=0xFFEF).contains(&code)
+    {
+        return (1.0, 0.0);
+    }
+    match ch {
+        ' ' => (0.28, 0.0),
+        '.' | ',' | ':' | ';' | '!' | '|' | '\'' | '′' => (0.28, 0.0),
+        '(' | ')' | '[' | ']' | '{' | '}' => (0.36, 0.0),
+        '+' | '-' | '=' | '±' | '∓' | '×' | '÷' | '≤' | '≥' | '≠' | '≈' | '≡' | '∼' | '≃' => {
+            (0.66, 0.0)
+        }
+        '⋅' | '∘' | '∙' => (0.34, 0.0),
+        '→' | '←' | '↔' | '⇒' | '⇐' | '⇔' | '↦' => (0.86, 0.0),
+        '⟶' | '⟵' | '⟹' | '⟺' | '⟼' => (1.28, 0.0),
+        '∂' | '∇' | 'ℏ' | 'ℓ' => (0.56, if italic { 0.05 } else { 0.0 }),
+        '∞' => (0.84, 0.0),
+        _ => (0.58, if italic { 0.045 } else { 0.0 }),
+    }
+}
