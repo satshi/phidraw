@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "PhiDraw — Lightweight cross-platform vector drawing software with built-in LaTeX math for theoretical physics and mathematics",
   "scripts": {
-    "build:wasm": "cargo build --target wasm32-unknown-unknown --release -p phidraw-wasm && cp target/wasm32-unknown-unknown/release/phidraw_wasm.wasm apps/web/public/phidraw_wasm.wasm",
+    "build:wasm": "cargo build --target wasm32-unknown-unknown --release -p phidraw-wasm && node -e \"require('fs').copyFileSync('target/wasm32-unknown-unknown/release/phidraw_wasm.wasm', 'apps/web/public/phidraw_wasm.wasm')\"",
     "dev:web": "pnpm --filter @phidraw/web dev",
     "build:web": "pnpm run build:wasm && pnpm --filter @phidraw/web build",
     "dev:desktop": "pnpm run build:wasm && pnpm --filter @phidraw/desktop tauri dev",
