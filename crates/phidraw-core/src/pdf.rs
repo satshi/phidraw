@@ -3,7 +3,7 @@ use std::f32::consts::PI;
 use phidraw_math::{FontSet, MacroTable};
 
 use crate::geometry::{compute_content_bbox, render_node_geometry_with_fonts};
-use crate::model::{DashKind, Document, FillKind, NodeKind};
+use crate::model::{DashKind, Document, FillKind, GradientStop, NodeKind};
 
 #[derive(Clone, Debug)]
 pub struct PdfExportOptions {
@@ -36,6 +36,8 @@ pub fn export_vector_pdf_with_options(
 ) -> Vec<u8> {
     let mut macros = MacroTable::with_physics_defaults();
     macros.parse_preamble(&doc.latex_preamble);
+    let resolved_fonts = doc.resolve_fonts(fonts);
+    let fonts = resolved_fonts.as_ref();
 
     let (crop_ox, crop_oy, w, h) = if let Some(margin) = opts.crop_margin_px {
         if let Some(cb) = compute_content_bbox(doc, None, &macros, fonts) {
@@ -67,6 +69,13 @@ pub fn export_vector_pdf_with_options(
             }
         }
     }
+
+    let bg_blend_rgb = if !doc.background.is_empty() && doc.background != "transparent" {
+        parse_hex_rgb(&doc.background)
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+    let mut shading_dicts: Vec<String> = Vec::new();
 
     let mut stream = String::with_capacity(8192);
 
@@ -148,13 +157,65 @@ pub fn export_vector_pdf_with_options(
                 )),
             }
 
-            // Fill / Hatching pass for closed shapes
+            // Fill / Hatching / Native PDF Shading pass for closed shapes
             if geom.closed && node.style.fill_kind != FillKind::None {
                 match node.style.fill_kind {
-                    FillKind::Solid | FillKind::LinearGradient => {
+                    FillKind::Solid => {
                         stream.push_str(&format!("{:.3} {:.3} {:.3} rg\n", fr, fg, fb));
                         write_pdf_path_from_svg(geom.main_path.as_deref().unwrap_or(""), h, &mut stream);
                         stream.push_str("f\n");
+                    }
+                    FillKind::LinearGradient => {
+                        let stops = node.style.effective_gradient_stops();
+                        let fn_dict = build_pdf_gradient_function(&stops, bg_blend_rgb);
+                        let (gx1, gy1, gx2, gy2) = node.style.linear_gradient_coords();
+                        let sh_idx = shading_dicts.len();
+                        shading_dicts.push(format!(
+                            "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [{gx1:.4} {gy1:.4} {gx2:.4} {gy2:.4}] /Extend [true true] /Function {fn_dict} >>"
+                        ));
+                        let bw = geom.bbox.width().max(1.0);
+                        let bh = geom.bbox.height().max(1.0);
+                        stream.push_str("q\n");
+                        write_pdf_path_from_svg(geom.main_path.as_deref().unwrap_or(""), h, &mut stream);
+                        stream.push_str("W n\n");
+                        stream.push_str(&format!(
+                            "{bw:.3} 0 0 {:.3} {:.3} {:.3} cm\n/SH{sh_idx} sh\nQ\n",
+                            -bh,
+                            geom.bbox.min_x,
+                            h - geom.bbox.min_y
+                        ));
+                    }
+                    FillKind::RadialGradient => {
+                        let stops = node.style.effective_gradient_stops();
+                        let fn_dict = build_pdf_gradient_function(&stops, bg_blend_rgb);
+                        let gcx = node.style.grad_center_x;
+                        let gcy = node.style.grad_center_y;
+                        let gr = node.style.grad_radius.clamp(0.05, 2.0);
+                        let mut gfx = node.style.grad_focal_x;
+                        let mut gfy = node.style.grad_focal_y;
+                        let fdx = gfx - gcx;
+                        let fdy = gfy - gcy;
+                        let fdist = fdx.hypot(fdy);
+                        if fdist > gr * 0.98 && fdist > 1e-5 {
+                            let k = (gr * 0.98) / fdist;
+                            gfx = gcx + fdx * k;
+                            gfy = gcy + fdy * k;
+                        }
+                        let sh_idx = shading_dicts.len();
+                        shading_dicts.push(format!(
+                            "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{gfx:.4} {gfy:.4} 0 {gcx:.4} {gcy:.4} {gr:.4}] /Extend [true true] /Function {fn_dict} >>"
+                        ));
+                        let bw = geom.bbox.width().max(1.0);
+                        let bh = geom.bbox.height().max(1.0);
+                        stream.push_str("q\n");
+                        write_pdf_path_from_svg(geom.main_path.as_deref().unwrap_or(""), h, &mut stream);
+                        stream.push_str("W n\n");
+                        stream.push_str(&format!(
+                            "{bw:.3} 0 0 {:.3} {:.3} {:.3} cm\n/SH{sh_idx} sh\nQ\n",
+                            -bh,
+                            geom.bbox.min_x,
+                            h - geom.bbox.min_y
+                        ));
                     }
                     FillKind::Hatch => {
                         stream.push_str("q\n");
@@ -324,7 +385,93 @@ pub fn export_vector_pdf_with_options(
     }
     stream.push_str("Q\n");
 
-    assemble_pdf_document(page_w_pt, page_h_pt, &alpha_states, stream.as_bytes())
+    assemble_pdf_document(
+        page_w_pt,
+        page_h_pt,
+        &alpha_states,
+        &shading_dicts,
+        stream.as_bytes(),
+    )
+}
+
+fn build_pdf_gradient_function(stops: &[GradientStop], bg_rgb: (f32, f32, f32)) -> String {
+    let blend = |stop: &GradientStop| -> (f32, f32, f32) {
+        let (r, g, b) = parse_hex_rgb(&stop.color);
+        let a = stop.opacity.clamp(0.0, 1.0);
+        (
+            r * a + bg_rgb.0 * (1.0 - a),
+            g * a + bg_rgb.1 * (1.0 - a),
+            b * a + bg_rgb.2 * (1.0 - a),
+        )
+    };
+
+    let mut pts: Vec<(f32, (f32, f32, f32))> = stops
+        .iter()
+        .map(|s| (s.offset.clamp(0.0, 1.0), blend(s)))
+        .collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    if pts.is_empty() {
+        return "<< /FunctionType 2 /Domain [0 1] /C0 [0.88 0.91 0.94] /C1 [0.58 0.64 0.72] /N 1 >>"
+            .to_string();
+    }
+    if pts[0].0 > 1e-4 {
+        let c0 = pts[0].1;
+        pts.insert(0, (0.0, c0));
+    }
+    if pts.last().unwrap().0 < 1.0 - 1e-4 {
+        let cl = pts.last().unwrap().1;
+        pts.push((1.0, cl));
+    }
+
+    let mut segs: Vec<(f32, f32, (f32, f32, f32), (f32, f32, f32))> = Vec::new();
+    for pair in pts.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        if t1 - t0 > 1e-4 {
+            segs.push((t0, t1, c0, c1));
+        }
+    }
+
+    if segs.is_empty() {
+        let c = pts[0].1;
+        return format!(
+            "<< /FunctionType 2 /Domain [0 1] /C0 [{:.4} {:.4} {:.4}] /C1 [{:.4} {:.4} {:.4}] /N 1 >>",
+            c.0, c.1, c.2, c.0, c.1, c.2
+        );
+    }
+
+    if segs.len() == 1 {
+        let (_, _, c0, c1) = segs[0];
+        return format!(
+            "<< /FunctionType 2 /Domain [0 1] /C0 [{:.4} {:.4} {:.4}] /C1 [{:.4} {:.4} {:.4}] /N 1 >>",
+            c0.0, c0.1, c0.2, c1.0, c1.1, c1.2
+        );
+    }
+
+    let mut fns = String::new();
+    let mut bounds = String::new();
+    let mut encode = String::new();
+    for (idx, &(_, t1, c0, c1)) in segs.iter().enumerate() {
+        if idx > 0 {
+            fns.push(' ');
+            encode.push(' ');
+        }
+        fns.push_str(&format!(
+            "<< /FunctionType 2 /Domain [0 1] /C0 [{:.4} {:.4} {:.4}] /C1 [{:.4} {:.4} {:.4}] /N 1 >>",
+            c0.0, c0.1, c0.2, c1.0, c1.1, c1.2
+        ));
+        encode.push_str("0 1");
+        if idx + 1 < segs.len() {
+            if !bounds.is_empty() {
+                bounds.push(' ');
+            }
+            bounds.push_str(&format!("{t1:.4}"));
+        }
+    }
+    format!(
+        "<< /FunctionType 3 /Domain [0 1] /Functions [{fns}] /Bounds [{bounds}] /Encode [{encode}] >>"
+    )
 }
 
 fn write_pdf_glyph_run(
@@ -595,6 +742,7 @@ fn assemble_pdf_document(
     w: f32,
     h: f32,
     alpha_states: &[u8],
+    shading_dicts: &[String],
     content_stream: &[u8],
 ) -> Vec<u8> {
     let mut pdf: Vec<u8> = Vec::with_capacity(content_stream.len() + 1024);
@@ -621,6 +769,15 @@ fn assemble_pdf_document(
         ext_gstate_res.push_str(" >>");
     }
 
+    let mut shading_res = String::new();
+    if !shading_dicts.is_empty() {
+        shading_res.push_str(" /Shading <<");
+        for i in 0..shading_dicts.len() {
+            shading_res.push_str(&format!(" /SH{i} {} 0 R", 10 + i));
+        }
+        shading_res.push_str(" >>");
+    }
+
     write_obj(&mut pdf, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
     write_obj(
         &mut pdf,
@@ -633,8 +790,8 @@ fn assemble_pdf_document(
         &mut offsets,
         3,
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >>{} >> /Contents 4 0 R >>",
-            w, h, ext_gstate_res
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >>{}{} >> /Contents 4 0 R >>",
+            w, h, ext_gstate_res, shading_res
         )
         .as_bytes(),
     );
@@ -675,6 +832,10 @@ fn assemble_pdf_document(
         9,
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
     );
+
+    for (i, dict) in shading_dicts.iter().enumerate() {
+        write_obj(&mut pdf, &mut offsets, 10 + i, dict.as_bytes());
+    }
 
     let xref_offset = pdf.len();
     pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());

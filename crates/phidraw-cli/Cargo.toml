@@ -1,0 +1,14 @@
+[package]
+name = "phidraw-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency headless CLI for PhiDraw: batch-export .svg diagrams to publication-grade vector PDF / outlined SVG for LaTeX, Makefile, and latexmk"
+
+[[bin]]
+name = "phidraw-cli"
+path = "src/main.rs"
+
+[dependencies]
+phidraw-core = { path = "../phidraw-core" }
+phidraw-math = { path = "../phidraw-math" }

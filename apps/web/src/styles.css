@@ -1,6 +1,6 @@
 @font-face {
-  font-family: "Latin Modern Math";
-  src: url("/fonts/latinmodern-math.otf") format("opentype");
+  font-family: "NewComputerModern Math";
+  src: url("/fonts/NewCMMath-Regular.otf") format("opentype");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -33,6 +33,46 @@
 @font-face {
   font-family: "Latin Modern Roman";
   src: url("/fonts/lmroman10-bolditalic.otf") format("opentype");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "TeX Gyre Termes Math";
+  src: url("/fonts/texgyretermes-math.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "TeX Gyre Termes";
+  src: url("/fonts/texgyretermes-regular.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "TeX Gyre Termes";
+  src: url("/fonts/texgyretermes-italic.otf") format("opentype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "TeX Gyre Termes";
+  src: url("/fonts/texgyretermes-bold.otf") format("opentype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "TeX Gyre Termes";
+  src: url("/fonts/texgyretermes-bolditalic.otf") format("opentype");
   font-weight: 700;
   font-style: italic;
   font-display: swap;
@@ -534,4 +574,108 @@ body,
   font-size: 16px;
   font-weight: 600;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+
+.node-toolbar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 24px);
+}
+
+.node-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(8px);
+}
+
+.node-toolbar-hint {
+  font-size: 10.5px;
+  color: #cbd5e1;
+  background: rgba(15, 23, 42, 0.82);
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(51, 65, 85, 0.7);
+}
+
+.node-toolbar .btn {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+
+.grad-preview-wrap {
+  position: relative;
+  height: 24px;
+  margin: 6px 0 10px;
+  border-radius: 6px;
+  border: 1px solid #475569;
+  cursor: crosshair;
+  background-image: linear-gradient(45deg, #334155 25%, transparent 25%),
+    linear-gradient(-45deg, #334155 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #334155 75%),
+    linear-gradient(-45deg, transparent 75%, #334155 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
+  background-color: #1e293b;
+}
+
+.grad-preview-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: 5px;
+}
+
+.grad-stop-pin {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 10px;
+  margin-left: -5px;
+  border-radius: 4px;
+  border: 2px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+  cursor: pointer;
+  z-index: 2;
+}
+
+.grad-stop-pin.active {
+  border-color: #38bdf8;
+  transform: scale(1.12);
+  z-index: 3;
+}
+
+.grad-stop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.grad-stop-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 5px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid transparent;
+}
+
+.grad-stop-row.active {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(2, 132, 199, 0.16);
 }

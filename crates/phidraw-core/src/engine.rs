@@ -10,8 +10,8 @@ use crate::geometry::{
 };
 use crate::json::JsonVal;
 use crate::model::{
-    ArcMode, ArrowKind, BezierNodeMode, BezierPoint, DashKind, Document, FillKind, Node, NodeKind,
-    ShapeStyle,
+    ArcMode, ArrowKind, BezierNodeMode, BezierPoint, DashKind, Document, FillKind, MathFontPreset,
+    Node, NodeKind, ShapeStyle,
 };
 use crate::pdf::{export_vector_pdf_with_options, PdfExportOptions};
 use crate::svg::{
@@ -44,7 +44,7 @@ impl Default for PhiDrawEngine {
             transform_baseline: None,
             fonts: FontSet::new(),
         };
-        eng.load_template("feynman");
+        eng.load_template("blank");
         eng.undo_stack.clear();
         eng.redo_stack.clear();
         eng
@@ -66,6 +66,10 @@ impl PhiDrawEngine {
         } else {
             None
         }
+    }
+
+    fn active_fonts(&self) -> Option<FontSet> {
+        self.doc.resolve_fonts(self.opt_fonts())
     }
 
     pub fn macros(&self) -> MacroTable {
@@ -269,6 +273,9 @@ impl PhiDrawEngine {
                 }
                 if let Some(pre) = req.get_str("latexPreamble") {
                     self.doc.latex_preamble = pre.to_string();
+                }
+                if let Some(mf) = req.get_str("mathFont") {
+                    self.doc.math_font = MathFontPreset::from_str(mf);
                 }
                 self.scene_to_json().to_json_string()
             }
@@ -1180,6 +1187,212 @@ impl PhiDrawEngine {
                 self.scene_to_json().to_json_string()
             }
 
+            "insert_path_node" => {
+                let target_id = req.get_u64("id").unwrap_or(0);
+                let seg_index = req.get_u64("segIndex").unwrap_or(0) as usize;
+                let t = req.get_f32("t").unwrap_or(0.5).clamp(0.01, 0.99);
+                let mut inserted_idx: Option<usize> = None;
+                let can_insert = self.doc.nodes.iter().any(|n| {
+                    n.id == target_id
+                        && !n.locked
+                        && matches!(&n.kind, NodeKind::Path { points, closed } if {
+                            let segs = if *closed { points.len() } else { points.len().saturating_sub(1) };
+                            points.len() >= 2 && seg_index < segs
+                        })
+                });
+                if can_insert {
+                    self.push_undo();
+                    if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                        if let NodeKind::Path { points, closed } = &mut node.kind {
+                            inserted_idx = Some(subdivide_bezier_segment(points, *closed, seg_index, t));
+                        }
+                    }
+                }
+                let mut out = self.scene_to_json();
+                if let Some(idx) = inserted_idx {
+                    out.insert("insertedIndex", JsonVal::Num(idx as f64));
+                }
+                out.to_json_string()
+            }
+
+            "insert_path_nodes_midpoints" => {
+                let target_id = req.get_u64("id").unwrap_or(0);
+                let indices = parse_usize_array(req.get("indices"));
+                let mut inserted_indices: Vec<usize> = Vec::new();
+                let segs_to_split = self.doc.nodes.iter().find(|n| n.id == target_id && !n.locked).and_then(|n| {
+                    if let NodeKind::Path { points, closed } = &n.kind {
+                        let segs = resolve_target_segments(points.len(), *closed, &indices);
+                        if segs.is_empty() { None } else { Some(segs) }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(mut segs) = segs_to_split {
+                    self.push_undo();
+                    segs.sort_unstable();
+                    segs.dedup();
+                    if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                        if let NodeKind::Path { points, closed } = &mut node.kind {
+                            // Split from highest segment index down so earlier indices stay valid
+                            for &seg in segs.iter().rev() {
+                                let ins = subdivide_bezier_segment(points, *closed, seg, 0.5);
+                                inserted_indices.push(ins);
+                            }
+                            // Recompute final positions of inserted indices after lower splits
+                            inserted_indices.reverse();
+                            for (offset, idx) in inserted_indices.iter_mut().enumerate() {
+                                *idx += offset;
+                            }
+                        }
+                    }
+                }
+                let mut out = self.scene_to_json();
+                out.insert(
+                    "insertedIndices",
+                    JsonVal::Arr(inserted_indices.into_iter().map(|i| JsonVal::Num(i as f64)).collect()),
+                );
+                out.to_json_string()
+            }
+
+            "delete_path_nodes" => {
+                let target_id = req.get_u64("id").unwrap_or(0);
+                let mut indices = parse_usize_array(req.get("indices"));
+                indices.sort_unstable();
+                indices.dedup();
+                if !indices.is_empty() {
+                    let can_delete = self.doc.nodes.iter().any(|n| {
+                        n.id == target_id
+                            && !n.locked
+                            && matches!(&n.kind, NodeKind::Path { points, .. } if points.len() > 2)
+                    });
+                    if can_delete {
+                        self.push_undo();
+                        if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                            if let NodeKind::Path { points, closed } = &mut node.kind {
+                                delete_bezier_nodes_preserving_curve(points, closed, &indices);
+                            }
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "set_path_node_mode" => {
+                let target_id = req.get_u64("id").unwrap_or(0);
+                let indices = parse_usize_array(req.get("indices"));
+                let mode_str = req.get_str("mode").unwrap_or("smooth");
+                let has_target = self.doc.nodes.iter().any(|n| {
+                    n.id == target_id
+                        && !n.locked
+                        && matches!(&n.kind, NodeKind::Path { points, .. } if !points.is_empty())
+                });
+                if has_target {
+                    self.push_undo();
+                    if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                        if let NodeKind::Path { points, closed } = &mut node.kind {
+                            let targets: Vec<usize> = if indices.is_empty() {
+                                (0..points.len()).collect()
+                            } else {
+                                indices.into_iter().filter(|&i| i < points.len()).collect()
+                            };
+                            apply_bezier_node_mode(points, *closed, &targets, mode_str);
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "convert_path_segments" => {
+                let target_id = req.get_u64("id").unwrap_or(0);
+                let indices = parse_usize_array(req.get("indices"));
+                let to_curve = req.get_bool("toCurve").unwrap_or(false);
+                let segs_opt = self.doc.nodes.iter().find(|n| n.id == target_id && !n.locked).and_then(|n| {
+                    if let NodeKind::Path { points, closed } = &n.kind {
+                        let segs = resolve_target_segments(points.len(), *closed, &indices);
+                        if segs.is_empty() { None } else { Some(segs) }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(segs) = segs_opt {
+                    self.push_undo();
+                    if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                        if let NodeKind::Path { points, closed } = &mut node.kind {
+                            let n = points.len();
+                            for seg in segs {
+                                let i0 = seg;
+                                let i1 = if *closed { (seg + 1) % n } else { seg + 1 };
+                                if i1 >= n {
+                                    continue;
+                                }
+                                let (p0x, p0y) = (points[i0].x, points[i0].y);
+                                let (p1x, p1y) = (points[i1].x, points[i1].y);
+                                if to_curve {
+                                    let out_len = (points[i0].out_x - p0x).hypot(points[i0].out_y - p0y);
+                                    let in_len = (points[i1].in_x - p1x).hypot(points[i1].in_y - p1y);
+                                    if out_len < 1.0 {
+                                        points[i0].out_x = p0x + (p1x - p0x) / 3.0;
+                                        points[i0].out_y = p0y + (p1y - p0y) / 3.0;
+                                    }
+                                    if in_len < 1.0 {
+                                        points[i1].in_x = p0x + (p1x - p0x) * (2.0 / 3.0);
+                                        points[i1].in_y = p0y + (p1y - p0y) * (2.0 / 3.0);
+                                    }
+                                } else {
+                                    points[i0].out_x = p0x;
+                                    points[i0].out_y = p0y;
+                                    points[i0].mode = BezierNodeMode::Corner;
+                                    points[i1].in_x = p1x;
+                                    points[i1].in_y = p1y;
+                                    points[i1].mode = BezierNodeMode::Corner;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "toggle_path_closed" => {
+                let target_id = req.get_u64("id").unwrap_or(0);
+                let ok = self.doc.nodes.iter().any(|n| {
+                    n.id == target_id
+                        && !n.locked
+                        && matches!(&n.kind, NodeKind::Path { points, .. } if points.len() >= 2)
+                });
+                if ok {
+                    self.push_undo();
+                    if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                        if let NodeKind::Path { closed, .. } = &mut node.kind {
+                            *closed = !*closed;
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "reverse_path" => {
+                let target_id = req.get_u64("id").unwrap_or(0);
+                let ok = self.doc.nodes.iter().any(|n| {
+                    n.id == target_id
+                        && !n.locked
+                        && matches!(&n.kind, NodeKind::Path { points, .. } if points.len() >= 2)
+                });
+                if ok {
+                    self.push_undo();
+                    if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                        if let NodeKind::Path { points, .. } = &mut node.kind {
+                            points.reverse();
+                            for p in points.iter_mut() {
+                                std::mem::swap(&mut p.in_x, &mut p.out_x);
+                                std::mem::swap(&mut p.in_y, &mut p.out_y);
+                            }
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
             "boolean_op" => {
                 let op_s = req.get_str("op").unwrap_or("union");
                 let op = match op_s {
@@ -1227,8 +1440,9 @@ impl PhiDrawEngine {
                 } else {
                     None
                 };
+                let active_f = self.active_fonts();
                 if let Some(cb) =
-                    compute_content_bbox(&self.doc, sel_slice, &macros, self.opt_fonts())
+                    compute_content_bbox(&self.doc, sel_slice, &macros, active_f.as_ref())
                 {
                     self.push_undo();
                     let dx = -cb.min_x + margin;
@@ -1282,6 +1496,91 @@ impl PhiDrawEngine {
                 self.scene_to_json().to_json_string()
             }
 
+            "insert_custom_component" => {
+                let cx = req.get_f32("cx").unwrap_or(self.doc.width * 0.5);
+                let cy = req.get_f32("cy").unwrap_or(self.doc.height * 0.5);
+                let part_name = req.get_str("name").unwrap_or("マイパーツ").to_string();
+                if let Some(arr) = req.get("nodes").and_then(|v| v.as_arr()) {
+                    let mut parsed: Vec<Node> = arr
+                        .iter()
+                        .filter_map(deserialize_node_from_roundtrip)
+                        .collect();
+                    if !parsed.is_empty() {
+                        let macros = self.macros();
+                        let active_f = self.active_fonts();
+                        let fonts_opt = active_f.as_ref();
+                        // Compute combined bbox of saved nodes to center cleanly at (cx, cy)
+                        let mut total: Option<BBox> = None;
+                        for n in &parsed {
+                            let g = render_node_geometry_with_fonts(n, &macros, fonts_opt);
+                            let wb = node_world_bbox(n, &g);
+                            total = Some(match total {
+                                Some(t) => t.union(wb),
+                                None => wb,
+                            });
+                        }
+                        let (dx, dy) = if let Some(tb) = total {
+                            let (ocx, ocy) = tb.center();
+                            (cx - ocx, cy - ocy)
+                        } else {
+                            (0.0, 0.0)
+                        };
+
+                        self.push_undo();
+                        self.active_group_id = None;
+
+                        // Check if already wrapped in a single common outermost group
+                        let already_single_group = parsed.len() >= 2
+                            && parsed[0].group_path.first().is_some()
+                            && parsed
+                                .iter()
+                                .all(|n| n.group_path.first() == parsed[0].group_path.first());
+                        let wrapper_gid = if parsed.len() >= 2 && !already_single_group {
+                            let g = self.doc.alloc_id();
+                            self.doc.set_group_name(g, part_name.clone());
+                            Some(g)
+                        } else {
+                            None
+                        };
+
+                        let mut gid_remap: BTreeMap<u64, u64> = BTreeMap::new();
+                        let mut new_ids = Vec::with_capacity(parsed.len());
+                        for n in &mut parsed {
+                            let nid = self.doc.alloc_id();
+                            n.id = nid;
+                            n.locked = false;
+                            n.visible = true;
+                            let mut remapped = Vec::new();
+                            if let Some(wg) = wrapper_gid {
+                                remapped.push(wg);
+                            }
+                            for (gi, &old_g) in n.group_path.iter().enumerate() {
+                                let new_g = if let Some(&mapped) = gid_remap.get(&old_g) {
+                                    mapped
+                                } else {
+                                    let fresh = self.doc.alloc_id();
+                                    let label = if gi == 0 && already_single_group {
+                                        part_name.clone()
+                                    } else {
+                                        format!("グループ {fresh}")
+                                    };
+                                    self.doc.set_group_name(fresh, label);
+                                    gid_remap.insert(old_g, fresh);
+                                    fresh
+                                };
+                                remapped.push(new_g);
+                            }
+                            n.group_path = remapped;
+                            n.kind.translate(dx, dy);
+                            new_ids.push(nid);
+                        }
+                        self.doc.nodes.extend(parsed);
+                        self.selected_ids = new_ids;
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
             "import_svg" => {
                 let svg_str = req.get_str("svg").unwrap_or("");
                 match import_svg(svg_str) {
@@ -1307,7 +1606,8 @@ impl PhiDrawEngine {
                 let src = req.get_str("source").unwrap_or("");
                 let fs = req.get_f32("fontSize").unwrap_or(18.0);
                 let macros = self.macros();
-                let tl = layout_rich_text_with_fonts(src, fs, &macros, self.opt_fonts());
+                let active_f = self.active_fonts();
+                let tl = layout_rich_text_with_fonts(src, fs, &macros, active_f.as_ref());
                 let mut res = JsonVal::obj();
                 res.insert("ok", JsonVal::Bool(true));
                 res.insert("layout", rich_text_layout_to_json(&tl));
@@ -1378,10 +1678,12 @@ impl PhiDrawEngine {
         doc_o.insert("showGrid", JsonVal::Bool(self.doc.show_grid));
         doc_o.insert("snapEnabled", JsonVal::Bool(self.doc.snap_enabled));
         doc_o.insert("latexPreamble", JsonVal::Str(self.doc.latex_preamble.clone()));
+        doc_o.insert("mathFont", JsonVal::Str(self.doc.math_font.as_str().to_string()));
         root.insert("doc", doc_o);
 
         let mut nodes_arr = Vec::with_capacity(self.doc.nodes.len());
-        let fonts_opt = self.opt_fonts();
+        let active_f = self.active_fonts();
+        let fonts_opt = active_f.as_ref();
         for node in &self.doc.nodes {
             let mut no = serialize_node_for_roundtrip(node);
             let geom = render_node_geometry_with_fonts(node, &macros, fonts_opt);
@@ -1440,6 +1742,7 @@ impl PhiDrawEngine {
 
     pub fn load_template(&mut self, template_name: &str) {
         let mut doc = Document::default();
+        doc.math_font = self.doc.math_font;
         match template_name {
             "feynman" => {
                 doc.width = 880.0;
@@ -1495,6 +1798,7 @@ impl PhiDrawEngine {
                         y2: 230.0,
                         wavelengths: 5.5,
                         amplitude: 11.0,
+                        curve: 0.0,
                     },
                 );
 
@@ -1540,6 +1844,7 @@ impl PhiDrawEngine {
                         amplitude: 13.0,
                         lead: 6.0,
                         helical: true,
+                        curve: 0.0,
                     },
                 );
 
@@ -1683,7 +1988,7 @@ impl PhiDrawEngine {
                 };
                 push_node(&mut doc, "Spring k", spring_style, NodeKind::Spring {
                     x1: 156.0, y1: 250.0, x2: 400.0, y2: 250.0,
-                    coils: 8, amplitude: 18.0, lead: 20.0, helical: false,
+                    coils: 8, amplitude: 18.0, lead: 20.0, helical: false, curve: 0.0,
                 });
 
                 // Mass block m
@@ -1964,6 +2269,7 @@ fn apply_node_patch(node: &mut Node, patch: &JsonVal) {
             amplitude,
             lead,
             helical,
+            curve,
         } => {
             if let Some(v) = patch.get_f32("x1") { *x1 = v; }
             if let Some(v) = patch.get_f32("y1") { *y1 = v; }
@@ -1973,6 +2279,7 @@ fn apply_node_patch(node: &mut Node, patch: &JsonVal) {
             if let Some(v) = patch.get_f32("amplitude") { *amplitude = v.clamp(2.0, 120.0); }
             if let Some(v) = patch.get_f32("lead") { *lead = v.clamp(0.0, 120.0); }
             if let Some(b) = patch.get_bool("helical") { *helical = b; }
+            if let Some(v) = patch.get_f32("curve") { *curve = v.clamp(-400.0, 400.0); }
         }
         NodeKind::Wave {
             x1,
@@ -1981,6 +2288,7 @@ fn apply_node_patch(node: &mut Node, patch: &JsonVal) {
             y2,
             wavelengths,
             amplitude,
+            curve,
         } => {
             if let Some(v) = patch.get_f32("x1") { *x1 = v; }
             if let Some(v) = patch.get_f32("y1") { *y1 = v; }
@@ -1988,6 +2296,7 @@ fn apply_node_patch(node: &mut Node, patch: &JsonVal) {
             if let Some(v) = patch.get_f32("y2") { *y2 = v; }
             if let Some(v) = patch.get_f32("wavelengths") { *wavelengths = v.clamp(0.5, 64.0); }
             if let Some(v) = patch.get_f32("amplitude") { *amplitude = v.clamp(1.0, 120.0); }
+            if let Some(v) = patch.get_f32("curve") { *curve = v.clamp(-400.0, 400.0); }
         }
         NodeKind::Path { points, closed } => {
             if let Some(arr) = patch.get("points").and_then(|a| a.as_arr()) {
@@ -2208,15 +2517,23 @@ fn scale_node_in_group_bbox(node: &mut Node, orig_bb: BBox, new_bb: BBox, macros
             *cy = ncy;
             *r = (*r * s_avg).max(1.0);
         }
-        NodeKind::Line { x1, y1, x2, y2 }
-        | NodeKind::Spring { x1, y1, x2, y2, .. }
-        | NodeKind::Wave { x1, y1, x2, y2, .. } => {
+        NodeKind::Line { x1, y1, x2, y2 } => {
             let (nx1, ny1) = map_pt(*x1, *y1);
             let (nx2, ny2) = map_pt(*x2, *y2);
             *x1 = nx1;
             *y1 = ny1;
             *x2 = nx2;
             *y2 = ny2;
+        }
+        NodeKind::Spring { x1, y1, x2, y2, curve, .. }
+        | NodeKind::Wave { x1, y1, x2, y2, curve, .. } => {
+            let (nx1, ny1) = map_pt(*x1, *y1);
+            let (nx2, ny2) = map_pt(*x2, *y2);
+            *x1 = nx1;
+            *y1 = ny1;
+            *x2 = nx2;
+            *y2 = ny2;
+            *curve *= s_avg;
         }
         NodeKind::Path { points, .. } => {
             for p in points {
@@ -2243,6 +2560,329 @@ fn scale_node_in_group_bbox(node: &mut Node, orig_bb: BBox, new_bb: BBox, macros
             *x = ncx - new_w * 0.5;
             *y = ncy - new_h * 0.5;
             *font_size = new_fs;
+        }
+    }
+}
+
+fn parse_usize_array(val: Option<&JsonVal>) -> Vec<usize> {
+    val.and_then(|v| v.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|u| u as usize))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolves which Bezier segments to operate on given selected vertex indices.
+/// - If 2+ consecutive vertices are selected, operates on every segment connecting two selected vertices.
+/// - If 1 vertex is selected (or no consecutive pair), operates on the segment starting at the first selected vertex (or ending at it if it's the last vertex of an open path).
+/// - If no vertices are selected, operates on all segments.
+fn resolve_target_segments(len: usize, closed: bool, indices: &[usize]) -> Vec<usize> {
+    if len < 2 {
+        return Vec::new();
+    }
+    let seg_count = if closed { len } else { len - 1 };
+    if indices.is_empty() {
+        return (0..seg_count).collect();
+    }
+    let mut selected = vec![false; len];
+    for &i in indices {
+        if i < len {
+            selected[i] = true;
+        }
+    }
+    let mut pairs = Vec::new();
+    for seg in 0..seg_count {
+        let next = (seg + 1) % len;
+        if selected[seg] && selected[next] {
+            pairs.push(seg);
+        }
+    }
+    if !pairs.is_empty() {
+        return pairs;
+    }
+    // Single selected vertex (or non-adjacent selection): pick outgoing segment of first selected vertex
+    if let Some(&first) = indices.iter().find(|&&i| i < len) {
+        if first < seg_count {
+            return vec![first];
+        } else if seg_count > 0 {
+            return vec![seg_count - 1];
+        }
+    }
+    Vec::new()
+}
+
+/// Exact de Casteljau cubic Bezier subdivision at parameter `t`, preserving curve geometry identically.
+fn subdivide_bezier_segment(
+    points: &mut Vec<BezierPoint>,
+    closed: bool,
+    seg_index: usize,
+    t: f32,
+) -> usize {
+    let n = points.len();
+    let i0 = seg_index;
+    let i1 = if closed { (seg_index + 1) % n } else { seg_index + 1 };
+    let p0 = points[i0].clone();
+    let p1 = points[i1].clone();
+
+    let lerp = |a: (f32, f32), b: (f32, f32), u: f32| -> (f32, f32) {
+        (a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u)
+    };
+
+    let a0 = (p0.x, p0.y);
+    let a1 = (p0.out_x, p0.out_y);
+    let a2 = (p1.in_x, p1.in_y);
+    let a3 = (p1.x, p1.y);
+
+    let is_straight = (a1.0 - a0.0).hypot(a1.1 - a0.1) < 0.5
+        && (a2.0 - a3.0).hypot(a2.1 - a3.1) < 0.5;
+
+    let q0 = lerp(a0, a1, t);
+    let q1 = lerp(a1, a2, t);
+    let q2 = lerp(a2, a3, t);
+    let r0 = lerp(q0, q1, t);
+    let r1 = lerp(q1, q2, t);
+    let s = lerp(r0, r1, t);
+
+    let new_pt = if is_straight {
+        BezierPoint::corner(s.0, s.1)
+    } else {
+        points[i0].out_x = q0.0;
+        points[i0].out_y = q0.1;
+        points[i1].in_x = q2.0;
+        points[i1].in_y = q2.1;
+        BezierPoint {
+            x: s.0,
+            y: s.1,
+            in_x: r0.0,
+            in_y: r0.1,
+            out_x: r1.0,
+            out_y: r1.1,
+            mode: BezierNodeMode::Smooth,
+        }
+    };
+
+    let insert_at = i0 + 1;
+    points.insert(insert_at, new_pt);
+    insert_at
+}
+
+/// Deletes selected Bezier vertices while preserving surrounding curve shape via inverse de Casteljau scaling.
+fn delete_bezier_nodes_preserving_curve(
+    points: &mut Vec<BezierPoint>,
+    closed: &mut bool,
+    sorted_indices: &[usize],
+) {
+    // Delete from back to front so indices remain valid; always keep at least 2 points
+    for &idx in sorted_indices.iter().rev() {
+        if points.len() <= 2 || idx >= points.len() {
+            continue;
+        }
+        let n = points.len();
+        let has_prev = *closed || idx > 0;
+        let has_next = *closed || idx + 1 < n;
+        if has_prev && has_next {
+            let prev_i = if idx == 0 { n - 1 } else { idx - 1 };
+            let next_i = (idx + 1) % n;
+            if prev_i != next_i {
+                let p_prev = points[prev_i].clone();
+                let p_mid = points[idx].clone();
+                let p_next = points[next_i].clone();
+                let d1 = (p_mid.x - p_prev.x).hypot(p_mid.y - p_prev.y);
+                let d2 = (p_next.x - p_mid.x).hypot(p_next.y - p_mid.y);
+                let d_span = (p_next.x - p_prev.x).hypot(p_next.y - p_prev.y);
+                let mid_has_handles = (p_mid.in_x - p_mid.x).hypot(p_mid.in_y - p_mid.y) > 0.5
+                    || (p_mid.out_x - p_mid.x).hypot(p_mid.out_y - p_mid.y) > 0.5;
+                if mid_has_handles && d1 + d2 > 1.0 && d_span > 1.0 {
+                    let t = (d1 / (d1 + d2)).clamp(0.12, 0.88);
+                    let max_h = d_span * 0.85;
+                    let ox = (p_prev.out_x - p_prev.x) / t;
+                    let oy = (p_prev.out_y - p_prev.y) / t;
+                    let olen = ox.hypot(oy);
+                    if olen > 0.5 {
+                        let k = (olen.min(max_h)) / olen;
+                        points[prev_i].out_x = p_prev.x + ox * k;
+                        points[prev_i].out_y = p_prev.y + oy * k;
+                    }
+                    let ix = (p_next.in_x - p_next.x) / (1.0 - t);
+                    let iy = (p_next.in_y - p_next.y) / (1.0 - t);
+                    let ilen = ix.hypot(iy);
+                    if ilen > 0.5 {
+                        let k = (ilen.min(max_h)) / ilen;
+                        points[next_i].in_x = p_next.x + ix * k;
+                        points[next_i].in_y = p_next.y + iy * k;
+                    }
+                }
+            }
+        }
+        points.remove(idx);
+    }
+    if *closed && points.len() < 3 {
+        *closed = false;
+    }
+}
+
+/// Applies Inkscape-style vertex modes (`sharp`, `corner`, `smooth`, `symmetric`, `auto`) to target vertices.
+fn apply_bezier_node_mode(
+    points: &mut [BezierPoint],
+    closed: bool,
+    targets: &[usize],
+    mode_str: &str,
+) {
+    let n = points.len();
+    if n == 0 {
+        return;
+    }
+    let snapshot = points.to_vec();
+
+    for &idx in targets {
+        if idx >= n {
+            continue;
+        }
+        let p = &mut points[idx];
+        match mode_str {
+            "sharp" => {
+                p.mode = BezierNodeMode::Corner;
+                p.in_x = p.x;
+                p.in_y = p.y;
+                p.out_x = p.x;
+                p.out_y = p.y;
+            }
+            "corner" => {
+                p.mode = BezierNodeMode::Corner;
+            }
+            "smooth" | "symmetric" | "auto" => {
+                let prev_pt = if idx > 0 {
+                    Some(&snapshot[idx - 1])
+                } else if closed && n > 1 {
+                    Some(&snapshot[n - 1])
+                } else {
+                    None
+                };
+                let next_pt = if idx + 1 < n {
+                    Some(&snapshot[idx + 1])
+                } else if closed && n > 1 {
+                    Some(&snapshot[0])
+                } else {
+                    None
+                };
+
+                let d_prev = prev_pt
+                    .map(|q| (p.x - q.x).hypot(p.y - q.y))
+                    .unwrap_or(0.0);
+                let d_next = next_pt
+                    .map(|q| (q.x - p.x).hypot(q.y - p.y))
+                    .unwrap_or(0.0);
+
+                // Compute Catmull-Rom chord tangent direction from neighbors
+                let auto_dir = match (prev_pt, next_pt) {
+                    (Some(a), Some(b)) => {
+                        let dx = b.x - a.x;
+                        let dy = b.y - a.y;
+                        let l = dx.hypot(dy);
+                        if l > 1e-3 {
+                            (dx / l, dy / l)
+                        } else {
+                            (1.0, 0.0)
+                        }
+                    }
+                    (None, Some(b)) => {
+                        let dx = b.x - p.x;
+                        let dy = b.y - p.y;
+                        let l = dx.hypot(dy);
+                        if l > 1e-3 { (dx / l, dy / l) } else { (1.0, 0.0) }
+                    }
+                    (Some(a), None) => {
+                        let dx = p.x - a.x;
+                        let dy = p.y - a.y;
+                        let l = dx.hypot(dy);
+                        if l > 1e-3 { (dx / l, dy / l) } else { (1.0, 0.0) }
+                    }
+                    (None, None) => (1.0, 0.0),
+                };
+
+                let in_dx = p.in_x - p.x;
+                let in_dy = p.in_y - p.y;
+                let out_dx = p.out_x - p.x;
+                let out_dy = p.out_y - p.y;
+                let in_len = in_dx.hypot(in_dy);
+                let out_len = out_dx.hypot(out_dy);
+
+                if mode_str == "auto" {
+                    p.mode = BezierNodeMode::Smooth;
+                    let len_in = if prev_pt.is_some() { (d_prev * 0.30).max(6.0) } else { 0.0 };
+                    let len_out = if next_pt.is_some() { (d_next * 0.30).max(6.0) } else { 0.0 };
+                    p.in_x = p.x - auto_dir.0 * len_in;
+                    p.in_y = p.y - auto_dir.1 * len_in;
+                    p.out_x = p.x + auto_dir.0 * len_out;
+                    p.out_y = p.y + auto_dir.1 * len_out;
+                    continue;
+                }
+
+                // Determine smooth tangent direction: preserve existing handle direction if available
+                let dir = if in_len > 1.0 && out_len > 1.0 {
+                    let tx = (out_dx / out_len) - (in_dx / in_len);
+                    let ty = (out_dy / out_len) - (in_dy / in_len);
+                    let tl = tx.hypot(ty);
+                    if tl > 1e-3 {
+                        (tx / tl, ty / tl)
+                    } else {
+                        auto_dir
+                    }
+                } else if out_len > 1.0 {
+                    (out_dx / out_len, out_dy / out_len)
+                } else if in_len > 1.0 {
+                    (-in_dx / in_len, -in_dy / in_len)
+                } else {
+                    auto_dir
+                };
+
+                if mode_str == "symmetric" {
+                    p.mode = BezierNodeMode::Symmetric;
+                    let sym_len = if in_len > 1.0 && out_len > 1.0 {
+                        (in_len + out_len) * 0.5
+                    } else if in_len > 1.0 {
+                        in_len
+                    } else if out_len > 1.0 {
+                        out_len
+                    } else {
+                        let base = match (prev_pt.is_some(), next_pt.is_some()) {
+                            (true, true) => d_prev.min(d_next) * 0.30,
+                            (true, false) => d_prev * 0.30,
+                            (false, true) => d_next * 0.30,
+                            (false, false) => 28.0,
+                        };
+                        base.clamp(10.0, 90.0)
+                    };
+                    p.in_x = p.x - dir.0 * sym_len;
+                    p.in_y = p.y - dir.1 * sym_len;
+                    p.out_x = p.x + dir.0 * sym_len;
+                    p.out_y = p.y + dir.1 * sym_len;
+                } else {
+                    // "smooth"
+                    p.mode = BezierNodeMode::Smooth;
+                    let new_in = if in_len > 1.0 {
+                        in_len
+                    } else if prev_pt.is_some() {
+                        (d_prev * 0.30).clamp(8.0, 90.0)
+                    } else {
+                        0.0
+                    };
+                    let new_out = if out_len > 1.0 {
+                        out_len
+                    } else if next_pt.is_some() {
+                        (d_next * 0.30).clamp(8.0, 90.0)
+                    } else {
+                        0.0
+                    };
+                    p.in_x = p.x - dir.0 * new_in;
+                    p.in_y = p.y - dir.1 * new_in;
+                    p.out_x = p.x + dir.0 * new_out;
+                    p.out_y = p.y + dir.1 * new_out;
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -10,6 +10,7 @@
     "dev:desktop": "pnpm run build:wasm && pnpm --filter @phidraw/desktop tauri dev",
     "build:desktop": "pnpm run build:wasm && pnpm --filter @phidraw/desktop tauri build",
     "build:mac": "pnpm run build:wasm && pnpm --filter @phidraw/desktop tauri build --bundles app",
+    "build:cli": "cargo build --release -p phidraw-cli",
     "test:rust": "cargo test"
   }
 }

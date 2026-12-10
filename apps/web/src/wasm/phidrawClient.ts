@@ -1,4 +1,4 @@
-import { RichTextLayout, SceneState, SnapGuide } from "../types";
+import { PathNodeEditMode, RichTextLayout, SceneState, SnapGuide } from "../types";
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -23,6 +23,8 @@ const decoder = new TextDecoder("utf-8");
 export class PhiDrawWasmClient {
   private exports: WasmExports;
   private sessionPtr: number;
+  private timesFontsLoaded = false;
+  private timesFontsPromise: Promise<number> | null = null;
 
   private constructor(exports: WasmExports) {
     this.exports = exports;
@@ -49,13 +51,16 @@ export class PhiDrawWasmClient {
   }
 
   loadFont(slot: string, bytes: Uint8Array): boolean {
-    if (!this.exports.phidraw_load_font || bytes.byteLength === 0) return false;
+    if (!this.exports.phidraw_load_font) return false;
+    if (bytes.byteLength === 0 && slot !== "cjk") return false;
     const slotBytes = encoder.encode(slot);
     const slotPtr = this.exports.phidraw_alloc(slotBytes.byteLength);
-    const dataPtr = this.exports.phidraw_alloc(bytes.byteLength);
+    const dataPtr = bytes.byteLength > 0 ? this.exports.phidraw_alloc(bytes.byteLength) : 0;
     try {
       new Uint8Array(this.exports.memory.buffer, slotPtr, slotBytes.byteLength).set(slotBytes);
-      new Uint8Array(this.exports.memory.buffer, dataPtr, bytes.byteLength).set(bytes);
+      if (bytes.byteLength > 0) {
+        new Uint8Array(this.exports.memory.buffer, dataPtr, bytes.byteLength).set(bytes);
+      }
       return (
         this.exports.phidraw_load_font(
           this.sessionPtr,
@@ -67,13 +72,19 @@ export class PhiDrawWasmClient {
       );
     } finally {
       this.exports.phidraw_dealloc(slotPtr, slotBytes.byteLength);
-      this.exports.phidraw_dealloc(dataPtr, bytes.byteLength);
+      if (bytes.byteLength > 0) {
+        this.exports.phidraw_dealloc(dataPtr, bytes.byteLength);
+      }
     }
+  }
+
+  clearCjkFont(): void {
+    this.loadFont("cjk", new Uint8Array(0));
   }
 
   async loadBundledFonts(): Promise<number> {
     const entries: [string, string][] = [
-      ["math", "/fonts/latinmodern-math.otf"],
+      ["math", "/fonts/NewCMMath-Regular.otf"],
       ["roman_regular", "/fonts/lmroman10-regular.otf"],
       ["roman_italic", "/fonts/lmroman10-italic.otf"],
       ["roman_bold", "/fonts/lmroman10-bold.otf"],
@@ -95,6 +106,46 @@ export class PhiDrawWasmClient {
       })
     );
     return loaded;
+  }
+
+  isTimesFontsLoaded(): boolean {
+    return this.timesFontsLoaded;
+  }
+
+  /** Lazily fetches & parses TeX Gyre Termes (Times) math + text OTFs only when needed. */
+  async loadTimesFonts(): Promise<number> {
+    if (this.timesFontsLoaded) return 5;
+    if (this.timesFontsPromise) return this.timesFontsPromise;
+    const entries: [string, string][] = [
+      ["times_math", "/fonts/texgyretermes-math.otf"],
+      ["times_regular", "/fonts/texgyretermes-regular.otf"],
+      ["times_italic", "/fonts/texgyretermes-italic.otf"],
+      ["times_bold", "/fonts/texgyretermes-bold.otf"],
+      ["times_bold_italic", "/fonts/texgyretermes-bolditalic.otf"],
+    ];
+    this.timesFontsPromise = (async () => {
+      let loaded = 0;
+      await Promise.all(
+        entries.map(async ([slot, url]) => {
+          try {
+            const res = await fetch(url);
+            if (!res.ok) return;
+            const buf = await res.arrayBuffer();
+            if (this.loadFont(slot, new Uint8Array(buf))) {
+              loaded += 1;
+            }
+          } catch {
+            // Ignore missing optional fonts
+          }
+        })
+      );
+      if (loaded > 0) {
+        this.timesFontsLoaded = true;
+      }
+      this.timesFontsPromise = null;
+      return loaded;
+    })();
+    return this.timesFontsPromise;
   }
 
   dispatch<T = SceneState>(payload: Record<string, unknown>): T {
@@ -345,6 +396,93 @@ export class PhiDrawWasmClient {
       preset,
       ...(cx !== undefined ? { cx } : {}),
       ...(cy !== undefined ? { cy } : {}),
+    });
+  }
+
+  insertCustomComponent(
+    name: string,
+    nodes: Record<string, unknown>[],
+    cx?: number,
+    cy?: number
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "insert_custom_component",
+      name,
+      nodes,
+      ...(cx !== undefined ? { cx } : {}),
+      ...(cy !== undefined ? { cy } : {}),
+    });
+  }
+
+  insertPathNode(
+    id: number,
+    segIndex: number,
+    t = 0.5
+  ): SceneState & { insertedIndex?: number } {
+    return this.dispatch<SceneState & { insertedIndex?: number }>({
+      cmd: "insert_path_node",
+      id,
+      segIndex,
+      t,
+    });
+  }
+
+  insertPathNodesMidpoints(
+    id: number,
+    indices: number[]
+  ): SceneState & { insertedIndices?: number[] } {
+    return this.dispatch<SceneState & { insertedIndices?: number[] }>({
+      cmd: "insert_path_nodes_midpoints",
+      id,
+      indices,
+    });
+  }
+
+  deletePathNodes(id: number, indices: number[]): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "delete_path_nodes",
+      id,
+      indices,
+    });
+  }
+
+  setPathNodeMode(
+    id: number,
+    indices: number[],
+    mode: PathNodeEditMode
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "set_path_node_mode",
+      id,
+      indices,
+      mode,
+    });
+  }
+
+  convertPathSegments(
+    id: number,
+    indices: number[],
+    toCurve: boolean
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "convert_path_segments",
+      id,
+      indices,
+      toCurve,
+    });
+  }
+
+  togglePathClosed(id: number): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "toggle_path_closed",
+      id,
+    });
+  }
+
+  reversePath(id: number): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "reverse_path",
+      id,
     });
   }
 

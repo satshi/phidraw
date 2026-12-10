@@ -3,7 +3,8 @@ use phidraw_math::{FontRole, FontSet, MacroTable};
 use crate::geometry::{compute_content_bbox, render_node_geometry_with_fonts};
 use crate::json::JsonVal;
 use crate::model::{
-    ArcMode, ArrowKind, BezierPoint, DashKind, Document, FillKind, Node, NodeKind, ShapeStyle,
+    ArcMode, ArrowKind, BezierPoint, DashKind, Document, FillKind, MathFontPreset, Node, NodeKind,
+    ShapeStyle,
 };
 
 #[derive(Clone, Debug)]
@@ -47,6 +48,8 @@ pub fn export_svg_with_options(
 ) -> String {
     let mut macros = MacroTable::with_physics_defaults();
     macros.parse_preamble(&doc.latex_preamble);
+    let resolved_fonts = doc.resolve_fonts(fonts);
+    let fonts = resolved_fonts.as_ref();
 
     let (crop_ox, crop_oy, out_w, out_h) = if let Some(margin) = opts.crop_margin_px {
         if let Some(cb) = compute_content_bbox(doc, None, &macros, fonts) {
@@ -99,11 +102,54 @@ pub fn export_svg_with_options(
             }
             FillKind::LinearGradient => {
                 let grad_id = format!("phi-grad-{}", node.id);
+                let (x1, y1, x2, y2) = node.style.linear_gradient_coords();
+                let stops = node.style.effective_gradient_stops();
                 defs.push_str(&format!(
-                    "    <linearGradient id=\"{grad_id}\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\">\n      <stop offset=\"0%\" stop-color=\"{}\" />\n      <stop offset=\"100%\" stop-color=\"{}\" />\n    </linearGradient>\n",
-                    xml_escape(&node.style.fill_color),
-                    xml_escape(&node.style.fill_color2)
+                    "    <linearGradient id=\"{grad_id}\" x1=\"{:.2}%\" y1=\"{:.2}%\" x2=\"{:.2}%\" y2=\"{:.2}%\">\n",
+                    x1 * 100.0,
+                    y1 * 100.0,
+                    x2 * 100.0,
+                    y2 * 100.0
                 ));
+                for st in &stops {
+                    let op_attr = if (st.opacity - 1.0).abs() > 1e-3 {
+                        format!(" stop-opacity=\"{:.3}\"", st.opacity)
+                    } else {
+                        String::new()
+                    };
+                    defs.push_str(&format!(
+                        "      <stop offset=\"{:.2}%\" stop-color=\"{}\"{op_attr} />\n",
+                        st.offset * 100.0,
+                        xml_escape(&st.color)
+                    ));
+                }
+                defs.push_str("    </linearGradient>\n");
+                format!("url(#{grad_id})")
+            }
+            FillKind::RadialGradient => {
+                let grad_id = format!("phi-rgrad-{}", node.id);
+                let stops = node.style.effective_gradient_stops();
+                let cx_p = node.style.grad_center_x * 100.0;
+                let cy_p = node.style.grad_center_y * 100.0;
+                let fx_p = node.style.grad_focal_x * 100.0;
+                let fy_p = node.style.grad_focal_y * 100.0;
+                let r_p = node.style.grad_radius.clamp(0.05, 2.0) * 100.0;
+                defs.push_str(&format!(
+                    "    <radialGradient id=\"{grad_id}\" cx=\"{cx_p:.2}%\" cy=\"{cy_p:.2}%\" fx=\"{fx_p:.2}%\" fy=\"{fy_p:.2}%\" r=\"{r_p:.2}%\">\n"
+                ));
+                for st in &stops {
+                    let op_attr = if (st.opacity - 1.0).abs() > 1e-3 {
+                        format!(" stop-opacity=\"{:.3}\"", st.opacity)
+                    } else {
+                        String::new()
+                    };
+                    defs.push_str(&format!(
+                        "      <stop offset=\"{:.2}%\" stop-color=\"{}\"{op_attr} />\n",
+                        st.offset * 100.0,
+                        xml_escape(&st.color)
+                    ));
+                }
+                defs.push_str("    </radialGradient>\n");
                 format!("url(#{grad_id})")
             }
         };
@@ -181,11 +227,17 @@ pub fn export_svg_with_options(
         ) = (&node.kind, &geom.text_layout)
         {
             for g in &tl.glyphs {
-                let family = match g.role {
-                    FontRole::MathSerif => {
-                        "'Latin Modern Roman', 'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
+                let family = match (doc.math_font, g.role) {
+                    (MathFontPreset::Times, FontRole::MathSerif) => {
+                        "'TeX Gyre Termes', 'TeX Gyre Termes Math', 'STIX Two Math', 'Times New Roman', serif"
                     }
-                    FontRole::Body => {
+                    (MathFontPreset::Times, FontRole::Body) => {
+                        "'TeX Gyre Termes', 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'Times New Roman', serif"
+                    }
+                    (MathFontPreset::ComputerModern, FontRole::MathSerif) => {
+                        "'Latin Modern Roman', 'NewComputerModern Math', 'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
+                    }
+                    (MathFontPreset::ComputerModern, FontRole::Body) => {
                         "'Latin Modern Roman', 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'STIX Two Text', serif"
                     }
                 };
@@ -352,6 +404,9 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                 }
                 if let Some(pre) = val.get_str("latexPreamble") {
                     doc.latex_preamble = pre.to_string();
+                }
+                if let Some(mf) = val.get_str("mathFont") {
+                    doc.math_font = MathFontPreset::from_str(mf);
                 }
                 if let Some(JsonVal::Obj(gn_map)) = val.get("groupNames") {
                     for (k, v) in gn_map {
@@ -581,6 +636,7 @@ fn serialize_doc_meta(doc: &Document) -> JsonVal {
     o.insert("background", JsonVal::Str(doc.background.clone()));
     o.insert("gridSize", JsonVal::Num(doc.grid_size as f64));
     o.insert("latexPreamble", JsonVal::Str(doc.latex_preamble.clone()));
+    o.insert("mathFont", JsonVal::Str(doc.math_font.as_str().to_string()));
     if !doc.group_names.is_empty() {
         let mut gn = JsonVal::obj();
         for (gid, name) in &doc.group_names {
@@ -655,6 +711,7 @@ pub fn serialize_node_for_roundtrip(node: &Node) -> JsonVal {
             amplitude,
             lead,
             helical,
+            curve,
         } => {
             o.insert("x1", JsonVal::Num(*x1 as f64));
             o.insert("y1", JsonVal::Num(*y1 as f64));
@@ -664,6 +721,7 @@ pub fn serialize_node_for_roundtrip(node: &Node) -> JsonVal {
             o.insert("amplitude", JsonVal::Num(*amplitude as f64));
             o.insert("lead", JsonVal::Num(*lead as f64));
             o.insert("helical", JsonVal::Bool(*helical));
+            o.insert("curve", JsonVal::Num(*curve as f64));
         }
         NodeKind::Wave {
             x1,
@@ -672,6 +730,7 @@ pub fn serialize_node_for_roundtrip(node: &Node) -> JsonVal {
             y2,
             wavelengths,
             amplitude,
+            curve,
         } => {
             o.insert("x1", JsonVal::Num(*x1 as f64));
             o.insert("y1", JsonVal::Num(*y1 as f64));
@@ -679,6 +738,7 @@ pub fn serialize_node_for_roundtrip(node: &Node) -> JsonVal {
             o.insert("y2", JsonVal::Num(*y2 as f64));
             o.insert("wavelengths", JsonVal::Num(*wavelengths as f64));
             o.insert("amplitude", JsonVal::Num(*amplitude as f64));
+            o.insert("curve", JsonVal::Num(*curve as f64));
         }
         NodeKind::Path { points, closed } => {
             o.insert(
@@ -751,6 +811,7 @@ pub fn deserialize_node_from_roundtrip(v: &JsonVal) -> Option<Node> {
             amplitude: v.get_f32("amplitude").unwrap_or(12.0),
             lead: v.get_f32("lead").unwrap_or(14.0),
             helical: v.get_bool("helical").unwrap_or(false),
+            curve: v.get_f32("curve").unwrap_or(0.0),
         },
         "wave" => NodeKind::Wave {
             x1: v.get_f32("x1").unwrap_or(0.0),
@@ -759,6 +820,7 @@ pub fn deserialize_node_from_roundtrip(v: &JsonVal) -> Option<Node> {
             y2: v.get_f32("y2").unwrap_or(0.0),
             wavelengths: v.get_f32("wavelengths").unwrap_or(4.0),
             amplitude: v.get_f32("amplitude").unwrap_or(10.0),
+            curve: v.get_f32("curve").unwrap_or(0.0),
         },
         "path" => {
             let pts = v

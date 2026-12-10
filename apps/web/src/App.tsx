@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   BBox,
   BezierPoint,
+  CustomPart,
   DisplayUnit,
   ExportPrefs,
+  GradientStop,
+  PathNodeEditMode,
   SceneNode,
   SceneState,
   ShapeStyle,
@@ -11,25 +14,40 @@ import {
 } from "./types";
 import { PhiDrawWasmClient } from "./wasm/phidrawClient";
 import {
+  ALT_KEY,
+  CjkFontStatus,
+  MOD_KEY,
   PX_PER_MM,
   PX_PER_PT,
+  SHIFT_KEY,
+  clearWebCjkFont,
+  exportMyPartsJsonFile,
   exportOutlinedSvgFile,
   exportPngFromSvg,
   exportPublicationPdf,
   getCurrentFileName,
+  getNativeFontStatus,
+  getPlatformLabel,
+  importMyPartsJsonFile,
   isTauriDesktop,
-  loadAutosaveSvg,
   loadDefaultPreamble,
   loadExportPrefs,
+  loadMyParts,
   loadPreferredUnit,
+  loadWebCjkFont,
   openSvgFile,
   openSvgFromNativePath,
+  pickNativeCjkFont,
+  pickWebFontFile,
   resetCurrentFileHandle,
+  resetNativeCjkFont,
   saveAutosaveSvg,
   saveDefaultPreamble,
   saveExportPrefs,
+  saveMyParts,
   savePreferredUnit,
   saveSvgFile,
+  saveWebCjkFont,
   syncWindowState,
 } from "./platform/platformBridge";
 import { FloatingMathEditor } from "./components/FloatingMathEditor";
@@ -38,9 +56,19 @@ import { InspectorPanel } from "./components/InspectorPanel";
 const DEFAULT_STYLE: ShapeStyle = {
   fillKind: "none",
   fillColor: "#dbeafe",
-  fillColor2: "#93c5fd",
+  fillColor2: "#3b82f6",
   hatchAngle: 45,
   hatchSpacing: 8,
+  gradAngle: 45,
+  gradCenterX: 0.5,
+  gradCenterY: 0.5,
+  gradFocalX: 0.5,
+  gradFocalY: 0.5,
+  gradRadius: 0.5,
+  gradStops: [
+    { offset: 0, color: "#dbeafe", opacity: 1 },
+    { offset: 1, color: "#3b82f6", opacity: 1 },
+  ],
   strokeEnabled: true,
   strokeColor: "#0f172a",
   strokeWidth: 2.0,
@@ -48,6 +76,9 @@ const DEFAULT_STYLE: ShapeStyle = {
   arrowStart: "none",
   arrowMid: "none",
   arrowEnd: "none",
+  decoKind: "none",
+  decoCount: 6,
+  decoAmplitude: 9,
   opacity: 1.0,
 };
 
@@ -111,6 +142,14 @@ type DragInteraction =
       anchorY: number;
     }
   | {
+      kind: "bend";
+      nodeId: number;
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+    }
+  | {
       kind: "create";
       nodeId: number;
       tool: ToolId;
@@ -122,6 +161,34 @@ type DragInteraction =
       nodeId: number;
       ptIndex: number;
       part: "anchor" | "in" | "out";
+      selectedIndices: number[];
+      startLocalX: number;
+      startLocalY: number;
+      origPoints: BezierPoint[];
+      bbox: BBox;
+      rotationDeg: number;
+    }
+  | {
+      kind: "bezier-segment";
+      nodeId: number;
+      segIndex: number;
+      t: number;
+      startLocalX: number;
+      startLocalY: number;
+      origPoints: BezierPoint[];
+      bbox: BBox;
+      rotationDeg: number;
+      moved: boolean;
+    }
+  | {
+      kind: "gradient-handle";
+      nodeId: number;
+      part: "center" | "focal" | "start" | "end" | "radius";
+      bbox: BBox;
+      rotationDeg: number;
+      origStyle: ShapeStyle;
+      startU: number;
+      startV: number;
     }
   | {
       kind: "pen-drag";
@@ -135,7 +202,7 @@ export const App: React.FC = () => {
   const [defaultStyle, setDefaultStyle] = useState<ShapeStyle>(DEFAULT_STYLE);
   const [view, setView] = useState({ panX: 48, panY: 36, zoom: 1.0 });
   const [cursorWorld, setCursorWorld] = useState({ x: 0, y: 0 });
-  const [fileName, setFileName] = useState("feynman_diagram.svg");
+  const [fileName, setFileName] = useState("untitled.svg");
   const [isDirty, setIsDirty] = useState(false);
   const [isDragHovering, setIsDragHovering] = useState(false);
   const [displayUnit, setDisplayUnit] = useState<DisplayUnit>(() => loadPreferredUnit());
@@ -143,6 +210,12 @@ export const App: React.FC = () => {
   const [savedDefaultPreamble, setSavedDefaultPreamble] = useState<string | null>(() =>
     loadDefaultPreamble()
   );
+  const [myParts, setMyParts] = useState<CustomPart[]>([]);
+  const [cjkFontStatus, setCjkFontStatus] = useState<CjkFontStatus>({
+    hasCjk: false,
+    cjkName: null,
+    isCustom: false,
+  });
   const [statusMsg, setStatusMsg] = useState("PhiDraw WASM エンジン準備完了");
 
   // Active floating RichText+LaTeX editor
@@ -150,6 +223,9 @@ export const App: React.FC = () => {
 
   // Active cubic Bezier Pen tool draft points
   const [penDraft, setPenDraft] = useState<BezierPoint[]>([]);
+
+  // Selected Bezier vertex indices in Node ("N") editing mode
+  const [selectedVertices, setSelectedVertices] = useState<number[]>([]);
 
   // Marquee selection overlay
   const [marqueeBox, setMarqueeBox] = useState<{
@@ -182,22 +258,38 @@ export const App: React.FC = () => {
         if (!mounted) return;
         const loadedFonts = await c.loadBundledFonts();
         if (!mounted) return;
-        const saved = loadAutosaveSvg();
-        let initialScene: SceneState;
-        if (saved && saved.includes("xmlns:phi=")) {
-          initialScene = c.importSvg(saved);
-          if (!initialScene.ok || initialScene.nodes.length === 0) {
-            initialScene = c.getScene();
-          }
-        } else {
-          initialScene = c.getScene();
+        let initialScene = c.getScene();
+        const defaultPreamble = loadDefaultPreamble();
+        if (defaultPreamble !== null) {
+          initialScene = c.dispatch({
+            cmd: "update_doc",
+            latexPreamble: defaultPreamble,
+            recordUndo: false,
+          });
         }
         lastSavedSvgRef.current = c.exportSvg(true);
         setClient(c);
         setScene(initialScene);
         setIsDirty(false);
         if (loadedFonts > 0) {
-          setStatusMsg(`Latin Modern 数式フォント読込完了 (${loadedFonts}書体)`);
+          setStatusMsg(`Computer Modern 数式フォント読込完了 (${loadedFonts}書体)`);
+        }
+        // Load Japanese outline font status: Native OS discovery on Desktop, IndexedDB on Web
+        if (isTauriDesktop()) {
+          void getNativeFontStatus().then((st) => {
+            if (mounted && st) setCjkFontStatus(st);
+          });
+        } else {
+          void loadWebCjkFont().then((savedFont) => {
+            if (!mounted || !savedFont) return;
+            if (c.loadFont("cjk", savedFont.bytes)) {
+              setCjkFontStatus({
+                hasCjk: true,
+                cjkName: savedFont.name,
+                isCustom: true,
+              });
+            }
+          });
         }
       })
       .catch((err) => {
@@ -208,6 +300,21 @@ export const App: React.FC = () => {
       mounted = false;
     };
   }, []);
+
+  // Lazily load TeX Gyre Termes (Times) math + text OTFs on demand whenever a document uses Times
+  useEffect(() => {
+    if (!client || scene?.doc.mathFont !== "times" || client.isTimesFontsLoaded()) return;
+    let cancelled = false;
+    void client.loadTimesFonts().then((n) => {
+      if (!cancelled && n > 0) {
+        setScene(client.getScene());
+        setStatusMsg(`Times (TeX Gyre Termes) 数式フォント読込完了 (${n}書体)`);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, scene?.doc.mathFont]);
 
   // Auto-save snapshot to localStorage & track exact dirty state against last saved snapshot
   useEffect(() => {
@@ -226,6 +333,55 @@ export const App: React.FC = () => {
   useEffect(() => {
     syncWindowState(fileName, isDirty);
   }, [fileName, isDirty]);
+
+  // Load saved My Parts from native Application Support / localStorage
+  useEffect(() => {
+    let mounted = true;
+    void loadMyParts().then((parts) => {
+      if (mounted) {
+        setMyParts(parts);
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Lazily load TeX Gyre Termes (Times) math + text OTFs on demand whenever a document uses Times
+  useEffect(() => {
+    if (!client || scene?.doc.mathFont !== "times" || client.isTimesFontsLoaded()) return;
+    let cancelled = false;
+    void client.loadTimesFonts().then((n) => {
+      if (!cancelled && n > 0) {
+        setScene(client.getScene());
+        setStatusMsg(`Times (TeX Gyre Termes) 数式フォント読込完了 (${n}書体)`);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, scene?.doc.mathFont]);
+
+  // Keep selected Bezier vertex indices valid when tool or selection changes
+  const activePathNodeId =
+    tool === "node" && scene && scene.selectedIds.length === 1
+      ? scene.nodes.find((n) => n.id === scene.selectedIds[0] && n.kind === "path")?.id ?? null
+      : null;
+  const activePathPointCount =
+    activePathNodeId !== null && scene
+      ? scene.nodes.find((n) => n.id === activePathNodeId)?.points?.length ?? 0
+      : 0;
+
+  useEffect(() => {
+    setSelectedVertices([]);
+  }, [activePathNodeId, tool]);
+
+  useEffect(() => {
+    setSelectedVertices((prev) => {
+      const next = prev.filter((i) => i >= 0 && i < activePathPointCount);
+      return next.length === prev.length ? prev : next;
+    });
+  }, [activePathPointCount]);
 
   // Browser tab unload guard when unsaved changes exist
   useEffect(() => {
@@ -406,6 +562,9 @@ export const App: React.FC = () => {
 
   const handleExportPdf = useCallback(async () => {
     if (!client) return;
+    if (scene?.doc.mathFont === "times" && !client.isTimesFontsLoaded()) {
+      await client.loadTimesFonts();
+    }
     const cropMarginPx = exportPrefs.autoCrop
       ? exportPrefs.cropMarginPt * PX_PER_PT
       : null;
@@ -420,10 +579,13 @@ export const App: React.FC = () => {
           : `${saved} をアウトラインPDFとして書き出しました`
       );
     }
-  }, [client, exportPrefs]);
+  }, [client, exportPrefs, scene?.doc.mathFont]);
 
   const handleExportOutlinedSvg = useCallback(async () => {
     if (!client) return;
+    if (scene?.doc.mathFont === "times" && !client.isTimesFontsLoaded()) {
+      await client.loadTimesFonts();
+    }
     const cropMarginPx = exportPrefs.autoCrop
       ? exportPrefs.cropMarginPt * PX_PER_PT
       : null;
@@ -439,7 +601,7 @@ export const App: React.FC = () => {
     if (saved) {
       setStatusMsg(`${saved} をアウトラインSVG（mm物理寸法）として書き出しました`);
     }
-  }, [client, exportPrefs]);
+  }, [client, exportPrefs, scene?.doc.mathFont]);
 
   const handleFitCanvasToContent = useCallback(
     (marginPx: number) => {
@@ -490,6 +652,11 @@ export const App: React.FC = () => {
       }
       if (mod && lower === "a") {
         e.preventDefault();
+        if (tool === "node" && activePathNodeId !== null && activePathPointCount > 0) {
+          setSelectedVertices(Array.from({ length: activePathPointCount }, (_, i) => i));
+          setStatusMsg(`パスの全頂点 (${activePathPointCount}個) を選択しました`);
+          return;
+        }
         setScene(client.selectAll());
         setStatusMsg(
           scene.activeGroupId !== null
@@ -562,6 +729,42 @@ export const App: React.FC = () => {
           e.key === "ArrowLeft" ||
           e.key === "ArrowRight")
       ) {
+        if (tool === "node" && activePathNodeId !== null && selectedVertices.length > 0) {
+          const target = scene.nodes.find((n) => n.id === activePathNodeId);
+          if (target?.points && !target.locked) {
+            e.preventDefault();
+            const step = e.shiftKey ? 10 : 1;
+            const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+            const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+            const now = Date.now();
+            const idsKey = `v:${activePathNodeId}:${selectedVertices.join(",")}`;
+            const recordUndo =
+              now - lastNudgeRef.current.time > 450 || lastNudgeRef.current.idsKey !== idsKey;
+            lastNudgeRef.current = { time: now, idsKey };
+            const pts = target.points.map((p, idx) =>
+              selectedVertices.includes(idx)
+                ? {
+                    ...p,
+                    x: p.x + dx,
+                    y: p.y + dy,
+                    inX: p.inX + dx,
+                    inY: p.inY + dy,
+                    outX: p.outX + dx,
+                    outY: p.outY + dy,
+                  }
+                : p
+            );
+            setScene(
+              client.dispatch({
+                cmd: "update_node",
+                id: activePathNodeId,
+                patch: { points: pts },
+                recordUndo,
+              })
+            );
+          }
+          return;
+        }
         if (scene.selectedIds.length > 0) {
           e.preventDefault();
           const step = e.shiftKey ? 10 : 1;
@@ -600,6 +803,14 @@ export const App: React.FC = () => {
         }
         if (e.key === "Escape") {
           setEditingTextId(null);
+          if (tool === "node" && selectedVertices.length > 0) {
+            setSelectedVertices([]);
+            return;
+          }
+          if (tool === "node") {
+            setTool("select");
+            return;
+          }
           if (scene.selectedIds.length > 0) {
             setScene(client.select([]));
           } else if (scene.activeGroupId !== null) {
@@ -611,6 +822,14 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Backspace" || e.key === "Delete") {
+        if (tool === "node" && activePathNodeId !== null && selectedVertices.length > 0) {
+          e.preventDefault();
+          const next = client.deletePathNodes(activePathNodeId, selectedVertices);
+          setScene(next);
+          setSelectedVertices([]);
+          setStatusMsg("選択したベジエ頂点を削除しました");
+          return;
+        }
         if (scene.selectedIds.length > 0) {
           e.preventDefault();
           setScene(client.dispatch({ cmd: "delete_selected" }));
@@ -647,6 +866,9 @@ export const App: React.FC = () => {
     scene,
     tool,
     penDraft,
+    activePathNodeId,
+    activePathPointCount,
+    selectedVertices,
     commitPenDraft,
     handleSaveSvg,
     handleOpenFile,
@@ -817,6 +1039,7 @@ export const App: React.FC = () => {
             amplitude: 14,
             lead: 14,
             helical: false,
+            curve: 0,
             style: defaultStyle,
           };
           break;
@@ -832,6 +1055,7 @@ export const App: React.FC = () => {
             amplitude: 13,
             lead: 6,
             helical: true,
+            curve: 0,
             style: defaultStyle,
           };
           break;
@@ -845,6 +1069,7 @@ export const App: React.FC = () => {
             y2: sy,
             wavelengths: 4.5,
             amplitude: 10,
+            curve: 0,
             style: defaultStyle,
           };
           break;
@@ -1042,6 +1267,36 @@ export const App: React.FC = () => {
       return;
     }
 
+    if (drag.kind === "bend") {
+      const mx = (drag.x1 + drag.x2) * 0.5;
+      const my = (drag.y1 + drag.y2) * 0.5;
+      const dx = drag.x2 - drag.x1;
+      const dy = drag.y2 - drag.y1;
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-3) {
+        const nx = -dy / len;
+        const ny = dx / len;
+        let curve = (rawW.x - mx) * nx + (rawW.y - my) * ny;
+        if (!e.altKey && Math.abs(curve) < 5 / view.zoom) {
+          curve = 0;
+        } else if (e.shiftKey) {
+          curve = Math.round(curve / 10) * 10;
+        } else {
+          curve = Math.round(curve * 10) / 10;
+        }
+        curve = Math.max(-400, Math.min(400, curve));
+        setScene(
+          client.dispatch({
+            cmd: "update_node",
+            id: drag.nodeId,
+            patch: { curve },
+            recordUndo: false,
+          })
+        );
+      }
+      return;
+    }
+
     if (drag.kind === "resize") {
       let px = rawW.x;
       let py = rawW.y;
@@ -1197,45 +1452,81 @@ export const App: React.FC = () => {
     }
 
     if (drag.kind === "bezier-handle") {
-      const target = scene.nodes.find((n) => n.id === drag.nodeId);
-      if (!target || !target.points) return;
-      const pts = target.points.map((p) => ({ ...p }));
+      const local = worldToNodeLocal(rawW.x, rawW.y, drag.bbox, drag.rotationDeg);
+      const pts = drag.origPoints.map((p) => ({ ...p }));
       const pt = pts[drag.ptIndex];
       if (!pt) return;
 
       if (drag.part === "anchor") {
-        const snapped = client.snapPoint(rawW.x, rawW.y, [drag.nodeId], 8 / view.zoom);
-        const dx = snapped.x - pt.x;
-        const dy = snapped.y - pt.y;
-        pt.x = snapped.x;
-        pt.y = snapped.y;
-        pt.inX += dx;
-        pt.inY += dy;
-        pt.outX += dx;
-        pt.outY += dy;
-      } else if (drag.part === "out") {
-        pt.outX = rawW.x;
-        pt.outY = rawW.y;
-        if (pt.mode === "symmetric") {
-          pt.inX = 2 * pt.x - rawW.x;
-          pt.inY = 2 * pt.y - rawW.y;
-        } else if (pt.mode === "smooth") {
-          const inLen = Math.hypot(pt.inX - pt.x, pt.inY - pt.y);
-          const ang = Math.atan2(pt.y - rawW.y, pt.x - rawW.x);
-          pt.inX = pt.x + inLen * Math.cos(ang);
-          pt.inY = pt.y + inLen * Math.sin(ang);
+        let dx = local.x - drag.startLocalX;
+        let dy = local.y - drag.startLocalY;
+        if (Math.abs(drag.rotationDeg) < 0.01 && !e.altKey) {
+          const snapped = client.snapPoint(
+            pt.x + dx,
+            pt.y + dy,
+            [drag.nodeId],
+            8 / view.zoom
+          );
+          dx = snapped.x - pt.x;
+          dy = snapped.y - pt.y;
+        }
+        if (e.shiftKey) {
+          if (Math.abs(dx) >= Math.abs(dy)) dy = 0;
+          else dx = 0;
+        }
+        const indices = drag.selectedIndices.includes(drag.ptIndex)
+          ? drag.selectedIndices
+          : [drag.ptIndex];
+        for (const i of indices) {
+          const p = pts[i];
+          if (!p) continue;
+          p.x += dx;
+          p.y += dy;
+          p.inX += dx;
+          p.inY += dy;
+          p.outX += dx;
+          p.outY += dy;
         }
       } else {
-        pt.inX = rawW.x;
-        pt.inY = rawW.y;
-        if (pt.mode === "symmetric") {
-          pt.outX = 2 * pt.x - rawW.x;
-          pt.outY = 2 * pt.y - rawW.y;
-        } else if (pt.mode === "smooth") {
-          const outLen = Math.hypot(pt.outX - pt.x, pt.outY - pt.y);
-          const ang = Math.atan2(pt.y - rawW.y, pt.x - rawW.x);
-          pt.outX = pt.x + outLen * Math.cos(ang);
-          pt.outY = pt.y + outLen * Math.sin(ang);
+        let hx = local.x;
+        let hy = local.y;
+        if (e.shiftKey) {
+          const ddx = hx - pt.x;
+          const ddy = hy - pt.y;
+          const dist = Math.hypot(ddx, ddy);
+          const step = Math.PI / 12; // 15 deg
+          const ang = Math.round(Math.atan2(ddy, ddx) / step) * step;
+          hx = pt.x + dist * Math.cos(ang);
+          hy = pt.y + dist * Math.sin(ang);
+        }
+        if (e.altKey) {
+          // Inkscape/Illustrator convention: Option/Alt breaks handle symmetry into independent cusp corner
+          pt.mode = "corner";
+        }
+        if (drag.part === "out") {
+          pt.outX = hx;
+          pt.outY = hy;
+          if (pt.mode === "symmetric") {
+            pt.inX = 2 * pt.x - hx;
+            pt.inY = 2 * pt.y - hy;
+          } else if (pt.mode === "smooth") {
+            const inLen = Math.hypot(pt.inX - pt.x, pt.inY - pt.y);
+            const ang = Math.atan2(pt.y - hy, pt.x - hx);
+            pt.inX = pt.x + inLen * Math.cos(ang);
+            pt.inY = pt.y + inLen * Math.sin(ang);
+          }
+        } else {
+          pt.inX = hx;
+          pt.inY = hy;
+          if (pt.mode === "symmetric") {
+            pt.outX = 2 * pt.x - hx;
+            pt.outY = 2 * pt.y - hy;
+          } else if (pt.mode === "smooth") {
+            const outLen = Math.hypot(pt.outX - pt.x, pt.outY - pt.y);
+            const ang = Math.atan2(pt.y - hy, pt.x - hx);
+            pt.outX = pt.x + outLen * Math.cos(ang);
+            pt.outY = pt.y + outLen * Math.sin(ang);
+          }
         }
       }
 
@@ -1244,6 +1535,115 @@ export const App: React.FC = () => {
           cmd: "update_node",
           id: drag.nodeId,
           patch: { points: pts },
+          recordUndo: false,
+        })
+      );
+      return;
+    }
+
+    if (drag.kind === "bezier-segment") {
+      const local = worldToNodeLocal(rawW.x, rawW.y, drag.bbox, drag.rotationDeg);
+      const dx = local.x - drag.startLocalX;
+      const dy = local.y - drag.startLocalY;
+      if (!drag.moved) {
+        if (Math.hypot(dx, dy) < 2.0 / view.zoom) return;
+        client.beginTransaction();
+        drag.moved = true;
+      }
+      const pts = drag.origPoints.map((p) => ({ ...p }));
+      const n = pts.length;
+      const i0 = drag.segIndex;
+      const i1 = (drag.segIndex + 1) % n;
+      const p0 = pts[i0];
+      const p1 = pts[i1];
+      if (!p0 || !p1) return;
+
+      const t = Math.max(0.15, Math.min(0.85, drag.t));
+      const mt = 1 - t;
+      const denom = 3 * mt * t * (mt * mt + t * t);
+      const k = denom > 1e-4 ? 1 / denom : 2.667;
+      const w0 = mt * k;
+      const w1 = t * k;
+
+      p0.outX += dx * w0;
+      p0.outY += dy * w0;
+      p1.inX += dx * w1;
+      p1.inY += dy * w1;
+
+      if (p0.mode === "symmetric") {
+        p0.inX = 2 * p0.x - p0.outX;
+        p0.inY = 2 * p0.y - p0.outY;
+      } else if (p0.mode === "smooth") {
+        const len = Math.hypot(p0.inX - p0.x, p0.inY - p0.y);
+        const ang = Math.atan2(p0.y - p0.outY, p0.x - p0.outX);
+        p0.inX = p0.x + len * Math.cos(ang);
+        p0.inY = p0.y + len * Math.sin(ang);
+      }
+      if (p1.mode === "symmetric") {
+        p1.outX = 2 * p1.x - p1.inX;
+        p1.outY = 2 * p1.y - p1.inY;
+      } else if (p1.mode === "smooth") {
+        const len = Math.hypot(p1.outX - p1.x, p1.outY - p1.y);
+        const ang = Math.atan2(p1.y - p1.inY, p1.x - p1.inX);
+        p1.outX = p1.x + len * Math.cos(ang);
+        p1.outY = p1.y + len * Math.sin(ang);
+      }
+
+      setScene(
+        client.dispatch({
+          cmd: "update_node",
+          id: drag.nodeId,
+          patch: { points: pts },
+          recordUndo: false,
+        })
+      );
+      return;
+    }
+
+    if (drag.kind === "gradient-handle") {
+      const local = worldToNodeLocal(rawW.x, rawW.y, drag.bbox, drag.rotationDeg);
+      const bw = Math.max(1, drag.bbox.maxX - drag.bbox.minX);
+      const bh = Math.max(1, drag.bbox.maxY - drag.bbox.minY);
+      const u = Math.max(-0.5, Math.min(1.5, (local.x - drag.bbox.minX) / bw));
+      const v = Math.max(-0.5, Math.min(1.5, (local.y - drag.bbox.minY) / bh));
+      const orig = drag.origStyle;
+      const patch: Partial<ShapeStyle> = {};
+
+      if (drag.part === "center") {
+        const du = u - drag.startU;
+        const dv = v - drag.startV;
+        patch.gradCenterX =
+          Math.round(Math.max(-0.5, Math.min(1.5, orig.gradCenterX + du)) * 1000) / 1000;
+        patch.gradCenterY =
+          Math.round(Math.max(-0.5, Math.min(1.5, orig.gradCenterY + dv)) * 1000) / 1000;
+        if (orig.fillKind === "radial" && !e.altKey) {
+          patch.gradFocalX =
+            Math.round(Math.max(-0.5, Math.min(1.5, orig.gradFocalX + du)) * 1000) / 1000;
+          patch.gradFocalY =
+            Math.round(Math.max(-0.5, Math.min(1.5, orig.gradFocalY + dv)) * 1000) / 1000;
+        }
+      } else if (drag.part === "focal") {
+        patch.gradFocalX = Math.round(u * 1000) / 1000;
+        patch.gradFocalY = Math.round(v * 1000) / 1000;
+      } else if (drag.part === "radius") {
+        const dist = Math.hypot(u - orig.gradCenterX, v - orig.gradCenterY);
+        patch.gradRadius = Math.round(Math.max(0.05, Math.min(2.0, dist)) * 1000) / 1000;
+      } else if (drag.part === "end" || drag.part === "start") {
+        const ddx = drag.part === "end" ? u - orig.gradCenterX : orig.gradCenterX - u;
+        const ddy = drag.part === "end" ? v - orig.gradCenterY : orig.gradCenterY - v;
+        let deg = ((Math.atan2(ddy, ddx) * 180) / Math.PI + 360) % 360;
+        if (e.shiftKey) {
+          deg = (Math.round(deg / 15) * 15) % 360;
+        }
+        const radius = Math.max(0.05, Math.min(2.0, Math.hypot(ddx, ddy)));
+        patch.gradAngle = Math.round(deg * 10) / 10;
+        patch.gradRadius = Math.round(radius * 1000) / 1000;
+      }
+
+      setScene(
+        client.dispatch({
+          cmd: "update_selected_style",
+          style: patch,
           recordUndo: false,
         })
       );
@@ -1294,9 +1694,12 @@ export const App: React.FC = () => {
     if (
       drag.kind === "move" ||
       drag.kind === "endpoint" ||
+      drag.kind === "bend" ||
       drag.kind === "resize" ||
       drag.kind === "rotate" ||
-      drag.kind === "bezier-handle"
+      drag.kind === "bezier-handle" ||
+      drag.kind === "gradient-handle" ||
+      (drag.kind === "bezier-segment" && drag.moved)
     ) {
       setRotateBadge(null);
       setScene(client.endTransaction());
@@ -1443,11 +1846,21 @@ export const App: React.FC = () => {
           className="select-compact"
           value=""
           onChange={(e) => {
-            const preset = e.target.value;
-            if (!preset) return;
-            const next = client.insertComponent(preset);
+            const val = e.target.value;
+            if (!val) return;
+            if (val.startsWith("custom:")) {
+              const partId = val.slice("custom:".length);
+              const part = myParts.find((p) => p.id === partId);
+              if (part) {
+                const next = client.insertCustomComponent(part.name, part.nodes);
+                setScene(next);
+                setStatusMsg(`マイパーツ「${part.name}」を挿入しました`);
+              }
+              return;
+            }
+            const next = client.insertComponent(val);
             setScene(next);
-            setStatusMsg(`部品「${preset}」をキャンバスに挿入しました`);
+            setStatusMsg(`部品「${val}」をキャンバスに挿入しました`);
           }}
         >
           <option value="" disabled>
@@ -1457,25 +1870,35 @@ export const App: React.FC = () => {
           <option value="axes_3d">3次元射影座標軸 (x, y, z)</option>
           <option value="light_cone">相対論: ミンコフスキー光円錐</option>
           <option value="feynman_loop">場の量子論: 1ループ自己エネルギー</option>
+          <option value="gluon_loop">場の量子論: QCD グルーオンループ (曲線)</option>
           <option value="potential_well">量子力学: 井戸型ポテンシャルと波動関数</option>
           <option value="torus">幾何・位相: 2次元トーラス多様体 T²</option>
           <option value="convex_lens">光学: 凸レンズと光軸</option>
+          {myParts.length > 0 && (
+            <optgroup label="★ マイパーツ">
+              {myParts.map((part) => (
+                <option key={part.id} value={`custom:${part.id}`}>
+                  ★ {part.name}
+                </option>
+              ))}
+            </optgroup>
+          )}
         </select>
 
-        <button className="btn" onClick={() => void handleOpenFile()} title="SVGを開く (Cmd/Ctrl+O) — ウィンドウへのD&Dも対応">
+        <button className="btn" onClick={() => void handleOpenFile()} title={`SVGを開く (${MOD_KEY}O) — ウィンドウへのD&Dも対応`}>
           開く
         </button>
         <button
           className="btn btn-primary"
           onClick={() => void handleSaveSvg(true, false)}
-          title="数式・部品データを保持したSVGとして保存 (Cmd/Ctrl+S)"
+          title={`数式・部品データを保持したSVGとして保存 (${MOD_KEY}S)`}
         >
           {isDirty && <span className="dirty-dot" title="未保存の変更があります" />}
           保存 (.svg)
         </button>
         <button
           className="btn"
-          title="LaTeX \\includegraphics 用：Latin Modern 数式＋日本語を完全アウトライン化した物理サイズ PDF を保存"
+          title="LaTeX \\includegraphics 用：数式（Computer Modern / Times）＋日本語を完全アウトライン化した物理サイズ PDF を保存"
           onClick={() => void handleExportPdf()}
         >
           PDF保存
@@ -1497,20 +1920,25 @@ export const App: React.FC = () => {
         <button
           className="btn"
           onClick={() => {
-            const cropMarginPx = exportPrefs.autoCrop
-              ? exportPrefs.cropMarginPt * PX_PER_PT
-              : null;
-            const svg = client.exportSvg({
-              includeMetadata: false,
-              outlineText: true,
-              cropMarginPx,
-              physicalMm: false,
-            });
-            const m = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
-            const ew = m ? Number(m[1]) || scene.doc.width : scene.doc.width;
-            const eh = m ? Number(m[2]) || scene.doc.height : scene.doc.height;
-            void exportPngFromSvg(svg, ew, eh, 3);
-            setStatusMsg("高解像度 PNG (3x) を書き出しました");
+            void (async () => {
+              if (scene.doc.mathFont === "times" && !client.isTimesFontsLoaded()) {
+                await client.loadTimesFonts();
+              }
+              const cropMarginPx = exportPrefs.autoCrop
+                ? exportPrefs.cropMarginPt * PX_PER_PT
+                : null;
+              const svg = client.exportSvg({
+                includeMetadata: false,
+                outlineText: true,
+                cropMarginPx,
+                physicalMm: false,
+              });
+              const m = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
+              const ew = m ? Number(m[1]) || scene.doc.width : scene.doc.width;
+              const eh = m ? Number(m[2]) || scene.doc.height : scene.doc.height;
+              await exportPngFromSvg(svg, ew, eh, 3);
+              setStatusMsg("高解像度 PNG (3x) を書き出しました");
+            })();
           }}
         >
           PNG出力
@@ -1522,7 +1950,7 @@ export const App: React.FC = () => {
           className="btn"
           disabled={!scene.canUndo}
           onClick={() => setScene(client.undo())}
-          title="元に戻す (Cmd/Ctrl+Z)"
+          title={`元に戻す (${MOD_KEY}Z)`}
         >
           ↶ 戻す
         </button>
@@ -1530,7 +1958,7 @@ export const App: React.FC = () => {
           className="btn"
           disabled={!scene.canRedo}
           onClick={() => setScene(client.redo())}
-          title="やり直す (Cmd/Ctrl+Shift+Z)"
+          title={`やり直す (${MOD_KEY}${SHIFT_KEY}Z)`}
         >
           ↷ やり直し
         </button>
@@ -1538,7 +1966,7 @@ export const App: React.FC = () => {
           className="btn"
           disabled={scene.selectedIds.length === 0}
           onClick={() => setScene(client.dispatch({ cmd: "duplicate_selected" }))}
-          title="複製 (Cmd/Ctrl+D)"
+          title={`複製 (${MOD_KEY}D)`}
         >
           複製
         </button>
@@ -1581,6 +2009,31 @@ export const App: React.FC = () => {
         >
           ⊹ スナップ
         </button>
+
+        <select
+          className="select-compact"
+          style={{ maxWidth: 152 }}
+          value={scene.doc.mathFont ?? "cm"}
+          title="図全体の LaTeX 数式・本文フォントを一括切替（Computer Modern / Times）"
+          onChange={(e) => {
+            const nextFont = e.target.value === "times" ? "times" : "cm";
+            setScene(
+              client.dispatch({
+                cmd: "update_doc",
+                mathFont: nextFont,
+                recordUndo: true,
+              })
+            );
+            setStatusMsg(
+              nextFont === "times"
+                ? "数式フォントを Times (TeX Gyre Termes) に切り替えました"
+                : "数式フォントを Computer Modern (NewCM) に切り替えました"
+            );
+          }}
+        >
+          <option value="cm">数式: Computer Modern</option>
+          <option value="times">数式: Times (Termes)</option>
+        </select>
 
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
           <button
@@ -1701,18 +2154,54 @@ export const App: React.FC = () => {
                     );
                   }
                   if (node.style.fillKind === "gradient") {
+                    const stops = getEffectiveGradientStops(node.style);
+                    const { x1, y1, x2, y2 } = getLinearGradientCoords(node.style);
                     return (
                       <linearGradient
                         key={`grad-${node.id}`}
                         id={`live-grad-${node.id}`}
-                        x1="0%"
-                        y1="0%"
-                        x2="100%"
-                        y2="100%"
+                        x1={`${(x1 * 100).toFixed(2)}%`}
+                        y1={`${(y1 * 100).toFixed(2)}%`}
+                        x2={`${(x2 * 100).toFixed(2)}%`}
+                        y2={`${(y2 * 100).toFixed(2)}%`}
                       >
-                        <stop offset="0%" stopColor={node.style.fillColor} />
-                        <stop offset="100%" stopColor={node.style.fillColor2} />
+                        {stops.map((st, si) => (
+                          <stop
+                            key={si}
+                            offset={`${(st.offset * 100).toFixed(2)}%`}
+                            stopColor={st.color}
+                            stopOpacity={st.opacity}
+                          />
+                        ))}
                       </linearGradient>
+                    );
+                  }
+                  if (node.style.fillKind === "radial") {
+                    const stops = getEffectiveGradientStops(node.style);
+                    const gcx = (node.style.gradCenterX ?? 0.5) * 100;
+                    const gcy = (node.style.gradCenterY ?? 0.5) * 100;
+                    const gfx = (node.style.gradFocalX ?? 0.5) * 100;
+                    const gfy = (node.style.gradFocalY ?? 0.5) * 100;
+                    const gr = Math.max(5, Math.min(200, (node.style.gradRadius ?? 0.5) * 100));
+                    return (
+                      <radialGradient
+                        key={`rgrad-${node.id}`}
+                        id={`live-rgrad-${node.id}`}
+                        cx={`${gcx.toFixed(2)}%`}
+                        cy={`${gcy.toFixed(2)}%`}
+                        fx={`${gfx.toFixed(2)}%`}
+                        fy={`${gfy.toFixed(2)}%`}
+                        r={`${gr.toFixed(2)}%`}
+                      >
+                        {stops.map((st, si) => (
+                          <stop
+                            key={si}
+                            offset={`${(st.offset * 100).toFixed(2)}%`}
+                            stopColor={st.color}
+                            stopOpacity={st.opacity}
+                          />
+                        ))}
+                      </radialGradient>
                     );
                   }
                   return null;
@@ -1765,6 +2254,8 @@ export const App: React.FC = () => {
                     ? style.fillColor
                     : style.fillKind === "hatch"
                     ? `url(#live-hatch-${node.id})`
+                    : style.fillKind === "radial"
+                    ? `url(#live-rgrad-${node.id})`
                     : `url(#live-grad-${node.id})`;
 
                 const dashArray =
@@ -1832,9 +2323,13 @@ export const App: React.FC = () => {
                             fontStyle={g.italic ? "italic" : "normal"}
                             fontWeight={g.bold ? 700 : 400}
                             fontFamily={
-                              g.role === "math"
-                                ? "'Latin Modern Roman', 'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
-                                : "'Latin Modern Roman', 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'STIX Two Text', serif"
+                              scene.doc.mathFont === "times"
+                                ? g.role === "math"
+                                  ? "'TeX Gyre Termes', 'TeX Gyre Termes Math', 'STIX Two Math', 'Times New Roman', serif"
+                                  : "'TeX Gyre Termes', 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'Times New Roman', serif"
+                                : g.role === "math"
+                                  ? "'Latin Modern Roman', 'NewComputerModern Math', 'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
+                                  : "'Latin Modern Roman', 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'STIX Two Text', serif"
                             }
                             xmlSpace="preserve"
                           >
@@ -2041,6 +2536,33 @@ export const App: React.FC = () => {
                           anchorY,
                         };
                       }}
+                      onStartBend={(e) => {
+                        if (!single) return;
+                        e.stopPropagation();
+                        svgRef.current?.setPointerCapture(e.pointerId);
+                        client.beginTransaction();
+                        dragRef.current = {
+                          kind: "bend",
+                          nodeId: single.id,
+                          x1: single.x1 ?? 0,
+                          y1: single.y1 ?? 0,
+                          x2: single.x2 ?? 0,
+                          y2: single.y2 ?? 0,
+                        };
+                      }}
+                      onResetBend={(e) => {
+                        if (!single) return;
+                        e.stopPropagation();
+                        setScene(
+                          client.dispatch({
+                            cmd: "update_node",
+                            id: single.id,
+                            patch: { curve: 0 },
+                            recordUndo: true,
+                          })
+                        );
+                        setStatusMsg("曲率を直線 (0 px) に戻しました");
+                      }}
                       onStartResize={(handle, e) => {
                         e.stopPropagation();
                         svgRef.current?.setPointerCapture(e.pointerId);
@@ -2083,125 +2605,532 @@ export const App: React.FC = () => {
                   );
                 })()}
 
-              {/* Cubic Bezier Node Edit Handles (N tool) */}
+              {/* On-Canvas Interactive Gradient Handles (Center / Angle / Focal / Radius) */}
+              {tool === "select" &&
+                singleSelected &&
+                !singleSelected.locked &&
+                singleSelected.render.closed &&
+                (singleSelected.style.fillKind === "gradient" ||
+                  singleSelected.style.fillKind === "radial") &&
+                (() => {
+                  const node = singleSelected;
+                  const b = node.render.bbox;
+                  const bw = Math.max(1, b.maxX - b.minX);
+                  const bh = Math.max(1, b.maxY - b.minY);
+                  const rcx = (b.minX + b.maxX) * 0.5;
+                  const rcy = (b.minY + b.maxY) * 0.5;
+                  const stops = getEffectiveGradientStops(node.style);
+                  const firstCol = stops[0]?.color ?? node.style.fillColor;
+                  const lastCol = stops[stops.length - 1]?.color ?? node.style.fillColor2;
+                  const startGradDrag = (
+                    part: "center" | "focal" | "start" | "end" | "radius",
+                    e: React.PointerEvent
+                  ) => {
+                    e.stopPropagation();
+                    svgRef.current?.setPointerCapture(e.pointerId);
+                    client.beginTransaction();
+                    const ptr = clientToWorld(e.clientX, e.clientY);
+                    const loc = worldToNodeLocal(ptr.x, ptr.y, b, node.rotationDeg);
+                    dragRef.current = {
+                      kind: "gradient-handle",
+                      nodeId: node.id,
+                      part,
+                      bbox: b,
+                      rotationDeg: node.rotationDeg,
+                      origStyle: { ...node.style },
+                      startU: (loc.x - b.minX) / bw,
+                      startV: (loc.y - b.minY) / bh,
+                    };
+                  };
+
+                  const gcx = b.minX + (node.style.gradCenterX ?? 0.5) * bw;
+                  const gcy = b.minY + (node.style.gradCenterY ?? 0.5) * bh;
+                  const hr = 5.0 / view.zoom;
+
+                  if (node.style.fillKind === "gradient") {
+                    const { x1, y1, x2, y2 } = getLinearGradientCoords(node.style);
+                    const sx = b.minX + x1 * bw;
+                    const sy = b.minY + y1 * bh;
+                    const ex = b.minX + x2 * bw;
+                    const ey = b.minY + y2 * bh;
+                    return (
+                      <g
+                        transform={
+                          Math.abs(node.rotationDeg) > 0.01
+                            ? `rotate(${node.rotationDeg} ${rcx} ${rcy})`
+                            : undefined
+                        }
+                      >
+                        <line
+                          x1={sx}
+                          y1={sy}
+                          x2={ex}
+                          y2={ey}
+                          stroke="#0f172a"
+                          strokeOpacity={0.65}
+                          strokeWidth={2.6 / view.zoom}
+                          pointerEvents="none"
+                        />
+                        <line
+                          x1={sx}
+                          y1={sy}
+                          x2={ex}
+                          y2={ey}
+                          stroke="#f8fafc"
+                          strokeWidth={1.3 / view.zoom}
+                          pointerEvents="none"
+                        />
+                        <circle
+                          cx={sx}
+                          cy={sy}
+                          r={hr}
+                          fill={firstCol}
+                          stroke="#ffffff"
+                          strokeWidth={1.8 / view.zoom}
+                          style={{ cursor: "grab" }}
+                          onPointerDown={(e) => startGradDrag("start", e)}
+                        >
+                          <title>ドラッグでグラデーション角度・幅を調整（Shift: 15°刻み）</title>
+                        </circle>
+                        <circle
+                          cx={ex}
+                          cy={ey}
+                          r={hr}
+                          fill={lastCol}
+                          stroke="#ffffff"
+                          strokeWidth={1.8 / view.zoom}
+                          style={{ cursor: "grab" }}
+                          onPointerDown={(e) => startGradDrag("end", e)}
+                        >
+                          <title>ドラッグでグラデーション角度・幅を調整（Shift: 15°刻み）</title>
+                        </circle>
+                        <circle
+                          cx={gcx}
+                          cy={gcy}
+                          r={hr * 1.15}
+                          fill="#ffffff"
+                          stroke="#4f46e5"
+                          strokeWidth={2.0 / view.zoom}
+                          style={{ cursor: "move" }}
+                          onPointerDown={(e) => startGradDrag("center", e)}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setScene(
+                              client.dispatch({
+                                cmd: "update_selected_style",
+                                style: { gradCenterX: 0.5, gradCenterY: 0.5 },
+                                recordUndo: true,
+                              })
+                            );
+                            setStatusMsg("グラデーション中心を中央 (50%, 50%) に戻しました");
+                          }}
+                        >
+                          <title>ドラッグで色の中心を移動（ダブルクリックで中央に戻す）</title>
+                        </circle>
+                      </g>
+                    );
+                  }
+
+                  // Radial gradient handles: center, focal highlight, and radius
+                  const gfx = b.minX + (node.style.gradFocalX ?? 0.5) * bw;
+                  const gfy = b.minY + (node.style.gradFocalY ?? 0.5) * bh;
+                  const grNorm = Math.max(0.05, node.style.gradRadius ?? 0.5);
+                  const rx = grNorm * bw;
+                  const ry = grNorm * bh;
+                  const rHandleX = gcx + rx;
+                  const rHandleY = gcy;
+                  const dSz = hr * 1.25;
+                  return (
+                    <g
+                      transform={
+                        Math.abs(node.rotationDeg) > 0.01
+                          ? `rotate(${node.rotationDeg} ${rcx} ${rcy})`
+                          : undefined
+                      }
+                    >
+                      <ellipse
+                        cx={gcx}
+                        cy={gcy}
+                        rx={rx}
+                        ry={ry}
+                        fill="none"
+                        stroke="#0f172a"
+                        strokeOpacity={0.5}
+                        strokeWidth={2.0 / view.zoom}
+                        strokeDasharray={`${4 / view.zoom},${3 / view.zoom}`}
+                        pointerEvents="none"
+                      />
+                      <ellipse
+                        cx={gcx}
+                        cy={gcy}
+                        rx={rx}
+                        ry={ry}
+                        fill="none"
+                        stroke="#f8fafc"
+                        strokeWidth={1.0 / view.zoom}
+                        strokeDasharray={`${4 / view.zoom},${3 / view.zoom}`}
+                        pointerEvents="none"
+                      />
+                      <line
+                        x1={gcx}
+                        y1={gcy}
+                        x2={rHandleX}
+                        y2={rHandleY}
+                        stroke="#ffffff"
+                        strokeWidth={1.3 / view.zoom}
+                        pointerEvents="none"
+                      />
+                      {Math.hypot(gfx - gcx, gfy - gcy) > 1 && (
+                        <line
+                          x1={gcx}
+                          y1={gcy}
+                          x2={gfx}
+                          y2={gfy}
+                          stroke="#f59e0b"
+                          strokeWidth={1.2 / view.zoom}
+                          strokeDasharray={`${3 / view.zoom},${2 / view.zoom}`}
+                          pointerEvents="none"
+                        />
+                      )}
+                      <circle
+                        cx={rHandleX}
+                        cy={rHandleY}
+                        r={hr}
+                        fill={lastCol}
+                        stroke="#ffffff"
+                        strokeWidth={1.8 / view.zoom}
+                        style={{ cursor: "ew-resize" }}
+                        onPointerDown={(e) => startGradDrag("radius", e)}
+                      >
+                        <title>ドラッグで放射半径を調整</title>
+                      </circle>
+                      <circle
+                        cx={gcx}
+                        cy={gcy}
+                        r={hr * 1.15}
+                        fill="#ffffff"
+                        stroke="#4f46e5"
+                        strokeWidth={2.0 / view.zoom}
+                        style={{ cursor: "move" }}
+                        onPointerDown={(e) => startGradDrag("center", e)}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          setScene(
+                            client.dispatch({
+                              cmd: "update_selected_style",
+                              style: {
+                                gradCenterX: 0.5,
+                                gradCenterY: 0.5,
+                                gradFocalX: 0.5,
+                                gradFocalY: 0.5,
+                              },
+                              recordUndo: true,
+                            })
+                          );
+                          setStatusMsg("放射グラデーションの中心を中央に戻しました");
+                        }}
+                      >
+                        <title>ドラッグで中心を移動（{ALT_KEY}併用で中心のみ移動 / ダブルクリックで中央に戻す）</title>
+                      </circle>
+                      <polygon
+                        points={`${gfx},${gfy - dSz} ${gfx + dSz},${gfy} ${gfx},${gfy + dSz} ${gfx - dSz},${gfy}`}
+                        fill={firstCol}
+                        stroke="#f59e0b"
+                        strokeWidth={1.7 / view.zoom}
+                        style={{ cursor: "crosshair" }}
+                        onPointerDown={(e) => startGradDrag("focal", e)}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          setScene(
+                            client.dispatch({
+                              cmd: "update_selected_style",
+                              style: {
+                                gradFocalX: node.style.gradCenterX ?? 0.5,
+                                gradFocalY: node.style.gradCenterY ?? 0.5,
+                              },
+                              recordUndo: true,
+                            })
+                          );
+                          setStatusMsg("光点（焦点）を中心へ戻しました");
+                        }}
+                      >
+                        <title>ドラッグで光点（焦点）を移動（ダブルクリックで中心と一致）</title>
+                      </polygon>
+                    </g>
+                  );
+                })()}
+
+              {/* Inkscape-style Cubic Bezier Node & Segment Editor (N tool) */}
               {tool === "node" &&
                 singleSelected &&
                 singleSelected.kind === "path" &&
-                singleSelected.points && (
-                  <g>
-                    {singleSelected.points.map((pt, idx) => {
-                      const hs = 4.2 / view.zoom;
-                      return (
-                        <g key={idx}>
-                          <line
-                            x1={pt.x}
-                            y1={pt.y}
-                            x2={pt.inX}
-                            y2={pt.inY}
-                            stroke="#38bdf8"
-                            strokeWidth={1.1 / view.zoom}
-                          />
-                          <line
-                            x1={pt.x}
-                            y1={pt.y}
-                            x2={pt.outX}
-                            y2={pt.outY}
-                            stroke="#38bdf8"
-                            strokeWidth={1.1 / view.zoom}
-                          />
-                          <circle
-                            cx={pt.inX}
-                            cy={pt.inY}
-                            r={hs * 0.85}
-                            fill="#38bdf8"
-                            stroke="#0f172a"
-                            strokeWidth={1 / view.zoom}
-                            style={{ cursor: "pointer" }}
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              client.beginTransaction();
-                              dragRef.current = {
-                                kind: "bezier-handle",
-                                nodeId: singleSelected.id,
-                                ptIndex: idx,
-                                part: "in",
-                              };
-                            }}
-                          />
-                          <circle
-                            cx={pt.outX}
-                            cy={pt.outY}
-                            r={hs * 0.85}
-                            fill="#38bdf8"
-                            stroke="#0f172a"
-                            strokeWidth={1 / view.zoom}
-                            style={{ cursor: "pointer" }}
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              client.beginTransaction();
-                              dragRef.current = {
-                                kind: "bezier-handle",
-                                nodeId: singleSelected.id,
-                                ptIndex: idx,
-                                part: "out",
-                              };
-                            }}
-                          />
-                          <rect
-                            x={pt.x - hs}
-                            y={pt.y - hs}
-                            width={hs * 2}
-                            height={hs * 2}
-                            fill="#ffffff"
-                            stroke="#0284c7"
-                            strokeWidth={1.5 / view.zoom}
-                            style={{ cursor: "move" }}
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              client.beginTransaction();
-                              dragRef.current = {
-                                kind: "bezier-handle",
-                                nodeId: singleSelected.id,
-                                ptIndex: idx,
-                                part: "anchor",
-                              };
-                            }}
-                            onDoubleClick={(e) => {
-                              e.stopPropagation();
-                              const pts = singleSelected.points!.map((p) => ({ ...p }));
-                              const target = pts[idx];
-                              target.mode =
-                                target.mode === "corner"
-                                  ? "symmetric"
-                                  : target.mode === "symmetric"
-                                  ? "smooth"
-                                  : "corner";
-                              if (target.mode === "corner") {
-                                target.inX = target.x;
-                                target.inY = target.y;
-                                target.outX = target.x;
-                                target.outY = target.y;
-                              } else if (
-                                Math.hypot(target.outX - target.x, target.outY - target.y) < 1
-                              ) {
-                                target.outX = target.x + 28;
-                                target.inX = target.x - 28;
-                              }
-                              setScene(
-                                client.dispatch({
-                                  cmd: "update_node",
-                                  id: singleSelected.id,
-                                  patch: { points: pts },
-                                  recordUndo: true,
-                                })
-                              );
-                            }}
-                          />
-                        </g>
-                      );
-                    })}
-                  </g>
-                )}
+                singleSelected.points &&
+                (() => {
+                  const node = singleSelected;
+                  const pts = node.points!;
+                  const closed = Boolean(node.closed);
+                  const segCount = closed ? pts.length : Math.max(0, pts.length - 1);
+                  const b = node.render.bbox;
+                  const rcx = (b.minX + b.maxX) * 0.5;
+                  const rcy = (b.minY + b.maxY) * 0.5;
+                  const hs = 4.6 / view.zoom;
+
+                  const showHandlesFor = (idx: number): boolean => {
+                    if (selectedVertices.length === 0) return true;
+                    if (selectedVertices.includes(idx)) return true;
+                    for (const si of selectedVertices) {
+                      const prev = si > 0 ? si - 1 : closed ? pts.length - 1 : -1;
+                      const next = si + 1 < pts.length ? si + 1 : closed ? 0 : -1;
+                      if (idx === prev || idx === next) return true;
+                    }
+                    return false;
+                  };
+
+                  return (
+                    <g
+                      transform={
+                        Math.abs(node.rotationDeg) > 0.01
+                          ? `rotate(${node.rotationDeg} ${rcx} ${rcy})`
+                          : undefined
+                      }
+                    >
+                      {/* Interactive Bezier Curve Segments (drag to bend, double-click to insert vertex) */}
+                      {Array.from({ length: segCount }, (_, segIdx) => {
+                        const p0 = pts[segIdx];
+                        const p1 = pts[(segIdx + 1) % pts.length];
+                        const segD = `M ${p0.x} ${p0.y} C ${p0.outX} ${p0.outY} ${p1.inX} ${p1.inY} ${p1.x} ${p1.y}`;
+                        const isSegSelected =
+                          selectedVertices.includes(segIdx) &&
+                          selectedVertices.includes((segIdx + 1) % pts.length);
+                        return (
+                          <g key={`seg-${segIdx}`}>
+                            <path
+                              d={segD}
+                              fill="none"
+                              stroke={isSegSelected ? "#0284c7" : "#38bdf8"}
+                              strokeOpacity={isSegSelected ? 0.9 : 0.45}
+                              strokeWidth={(isSegSelected ? 2.6 : 1.4) / view.zoom}
+                              pointerEvents="none"
+                            />
+                            <path
+                              d={segD}
+                              fill="none"
+                              stroke="transparent"
+                              strokeWidth={12 / view.zoom}
+                              style={{ cursor: "pointer" }}
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                if (e.detail >= 2) return;
+                                svgRef.current?.setPointerCapture(e.pointerId);
+                                const ptr = clientToWorld(e.clientX, e.clientY);
+                                const loc = worldToNodeLocal(ptr.x, ptr.y, b, node.rotationDeg);
+                                const bestT = findClosestCubicT(p0, p1, loc.x, loc.y);
+                                setSelectedVertices([segIdx, (segIdx + 1) % pts.length]);
+                                dragRef.current = {
+                                  kind: "bezier-segment",
+                                  nodeId: node.id,
+                                  segIndex: segIdx,
+                                  t: bestT,
+                                  startLocalX: loc.x,
+                                  startLocalY: loc.y,
+                                  origPoints: pts.map((p) => ({ ...p })),
+                                  bbox: b,
+                                  rotationDeg: node.rotationDeg,
+                                  moved: false,
+                                };
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                const ptr = clientToWorld(e.clientX, e.clientY);
+                                const loc = worldToNodeLocal(ptr.x, ptr.y, b, node.rotationDeg);
+                                const bestT = findClosestCubicT(p0, p1, loc.x, loc.y);
+                                const res = client.insertPathNode(node.id, segIdx, bestT);
+                                setScene(res);
+                                if (typeof res.insertedIndex === "number") {
+                                  setSelectedVertices([res.insertedIndex]);
+                                }
+                                setStatusMsg("曲線上に新しい頂点を追加しました");
+                              }}
+                            >
+                              <title>ドラッグで曲線を直接変形 / ダブルクリックで頂点追加</title>
+                            </path>
+                          </g>
+                        );
+                      })}
+
+                      {/* Tangent Handles & Vertices */}
+                      {pts.map((pt, idx) => {
+                        const isSel = selectedVertices.includes(idx);
+                        const visibleHandles = showHandlesFor(idx);
+                        const hasIn = Math.hypot(pt.inX - pt.x, pt.inY - pt.y) > 0.6;
+                        const hasOut = Math.hypot(pt.outX - pt.x, pt.outY - pt.y) > 0.6;
+
+                        const startHandleDrag = (
+                          part: "anchor" | "in" | "out",
+                          e: React.PointerEvent
+                        ) => {
+                          e.stopPropagation();
+                          svgRef.current?.setPointerCapture(e.pointerId);
+                          let nextSel = selectedVertices;
+                          if (part === "anchor") {
+                            if (e.shiftKey) {
+                              nextSel = isSel
+                                ? selectedVertices.filter((i) => i !== idx)
+                                : [...selectedVertices, idx];
+                              setSelectedVertices(nextSel);
+                              return;
+                            } else if (!isSel) {
+                              nextSel = [idx];
+                              setSelectedVertices(nextSel);
+                            }
+                          } else {
+                            if (!isSel) {
+                              nextSel = [idx];
+                              setSelectedVertices(nextSel);
+                            }
+                          }
+                          client.beginTransaction();
+                          const ptr = clientToWorld(e.clientX, e.clientY);
+                          const loc = worldToNodeLocal(ptr.x, ptr.y, b, node.rotationDeg);
+                          dragRef.current = {
+                            kind: "bezier-handle",
+                            nodeId: node.id,
+                            ptIndex: idx,
+                            part,
+                            selectedIndices: nextSel,
+                            startLocalX: loc.x,
+                            startLocalY: loc.y,
+                            origPoints: pts.map((p) => ({ ...p })),
+                            bbox: b,
+                            rotationDeg: node.rotationDeg,
+                          };
+                        };
+
+                        const onVertexDoubleClick = (e: React.MouseEvent) => {
+                          e.stopPropagation();
+                          const nextMode: PathNodeEditMode =
+                            pt.mode === "corner"
+                              ? "smooth"
+                              : pt.mode === "smooth"
+                              ? "symmetric"
+                              : "sharp";
+                          const next = client.setPathNodeMode(node.id, [idx], nextMode);
+                          setScene(next);
+                          setSelectedVertices([idx]);
+                          const label =
+                            nextMode === "smooth"
+                              ? "なめらか"
+                              : nextMode === "symmetric"
+                              ? "対称"
+                              : "尖らせる";
+                          setStatusMsg(`頂点 #${idx + 1} を「${label}」に変更しました`);
+                        };
+
+                        const vFill = isSel ? "#0284c7" : "#ffffff";
+                        const vStroke = isSel ? "#ffffff" : "#0284c7";
+
+                        return (
+                          <g key={idx}>
+                            {visibleHandles && hasIn && (
+                              <>
+                                <line
+                                  x1={pt.x}
+                                  y1={pt.y}
+                                  x2={pt.inX}
+                                  y2={pt.inY}
+                                  stroke={isSel ? "#0284c7" : "#38bdf8"}
+                                  strokeWidth={1.2 / view.zoom}
+                                  pointerEvents="none"
+                                />
+                                <circle
+                                  cx={pt.inX}
+                                  cy={pt.inY}
+                                  r={hs * 0.78}
+                                  fill={isSel ? "#38bdf8" : "#e0f2fe"}
+                                  stroke="#0f172a"
+                                  strokeWidth={1.1 / view.zoom}
+                                  style={{ cursor: "pointer" }}
+                                  onPointerDown={(e) => startHandleDrag("in", e)}
+                                >
+                                  <title>接線ハンドル（{ALT_KEY}ドラッグで独立角 / Shiftで15°刻み）</title>
+                                </circle>
+                              </>
+                            )}
+                            {visibleHandles && hasOut && (
+                              <>
+                                <line
+                                  x1={pt.x}
+                                  y1={pt.y}
+                                  x2={pt.outX}
+                                  y2={pt.outY}
+                                  stroke={isSel ? "#0284c7" : "#38bdf8"}
+                                  strokeWidth={1.2 / view.zoom}
+                                  pointerEvents="none"
+                                />
+                                <circle
+                                  cx={pt.outX}
+                                  cy={pt.outY}
+                                  r={hs * 0.78}
+                                  fill={isSel ? "#38bdf8" : "#e0f2fe"}
+                                  stroke="#0f172a"
+                                  strokeWidth={1.1 / view.zoom}
+                                  style={{ cursor: "pointer" }}
+                                  onPointerDown={(e) => startHandleDrag("out", e)}
+                                >
+                                  <title>接線ハンドル（{ALT_KEY}ドラッグで独立角 / Shiftで15°刻み）</title>
+                                </circle>
+                              </>
+                            )}
+
+                            {/* Inkscape-style vertex shapes: Diamond=Corner, Square=Smooth, Circle=Symmetric */}
+                            {pt.mode === "corner" ? (
+                              <polygon
+                                points={`${pt.x},${pt.y - hs * 1.25} ${pt.x + hs * 1.25},${pt.y} ${pt.x},${pt.y + hs * 1.25} ${pt.x - hs * 1.25},${pt.y}`}
+                                fill={vFill}
+                                stroke={vStroke}
+                                strokeWidth={1.6 / view.zoom}
+                                style={{ cursor: "move" }}
+                                onPointerDown={(e) => startHandleDrag("anchor", e)}
+                                onDoubleClick={onVertexDoubleClick}
+                              >
+                                <title>角頂点 ◇（Shiftクリック複数選択 / ダブルクリックでなめらか化 / Deleteで削除）</title>
+                              </polygon>
+                            ) : pt.mode === "symmetric" ? (
+                              <circle
+                                cx={pt.x}
+                                cy={pt.y}
+                                r={hs * 1.05}
+                                fill={vFill}
+                                stroke={vStroke}
+                                strokeWidth={1.6 / view.zoom}
+                                style={{ cursor: "move" }}
+                                onPointerDown={(e) => startHandleDrag("anchor", e)}
+                                onDoubleClick={onVertexDoubleClick}
+                              >
+                                <title>対称頂点 ○（Shiftクリック複数選択 / ダブルクリックで尖らせる / Deleteで削除）</title>
+                              </circle>
+                            ) : (
+                              <rect
+                                x={pt.x - hs}
+                                y={pt.y - hs}
+                                width={hs * 2}
+                                height={hs * 2}
+                                fill={vFill}
+                                stroke={vStroke}
+                                strokeWidth={1.6 / view.zoom}
+                                style={{ cursor: "move" }}
+                                onPointerDown={(e) => startHandleDrag("anchor", e)}
+                                onDoubleClick={onVertexDoubleClick}
+                              >
+                                <title>なめらか頂点 □（Shiftクリック複数選択 / ダブルクリックで対称化 / Deleteで削除）</title>
+                              </rect>
+                            )}
+                          </g>
+                        );
+                      })}
+                    </g>
+                  );
+                })()}
 
               {/* Smart Snapping Guides */}
               {scene.guides.map((g, gi) =>
@@ -2297,6 +3226,173 @@ export const App: React.FC = () => {
               </button>
             </div>
           )}
+
+          {/* Inkscape-style Floating Bezier Node Editing Toolbar (N tool) */}
+          {tool === "node" && singleSelected && singleSelected.kind === "path" && !singleSelected.locked && (
+            <div className="node-toolbar">
+              <div className="node-toolbar-row">
+                <button
+                  className="btn btn-primary"
+                  title="選択セグメントの中点に頂点を追加（曲線ダブルクリックでも追加可能）"
+                  onClick={() => {
+                    const res = client.insertPathNodesMidpoints(
+                      singleSelected.id,
+                      selectedVertices
+                    );
+                    setScene(res);
+                    if (res.insertedIndices && res.insertedIndices.length > 0) {
+                      setSelectedVertices(res.insertedIndices);
+                    }
+                    setStatusMsg("セグメント中点に頂点を追加しました");
+                  }}
+                >
+                  ＋ 頂点追加
+                </button>
+                <button
+                  className="btn"
+                  disabled={
+                    selectedVertices.length === 0 || (singleSelected.points?.length ?? 0) <= 2
+                  }
+                  title="選択した頂点を削除 (Delete / Backspace)"
+                  onClick={() => {
+                    setScene(client.deletePathNodes(singleSelected.id, selectedVertices));
+                    setSelectedVertices([]);
+                    setStatusMsg("選択した頂点を削除しました");
+                  }}
+                >
+                  − 頂点削除
+                </button>
+
+                <div className="divider-v" />
+
+                <button
+                  className="btn"
+                  title="選択頂点のハンドルを折りたたんで鋭く尖らせる"
+                  onClick={() => {
+                    setScene(client.setPathNodeMode(singleSelected.id, selectedVertices, "sharp"));
+                    setStatusMsg("頂点を尖らせました");
+                  }}
+                >
+                  ◇ 尖らせる
+                </button>
+                <button
+                  className="btn"
+                  title="左右の接線ハンドルを独立して動かせる角頂点（カスプ）にする"
+                  onClick={() => {
+                    setScene(client.setPathNodeMode(singleSelected.id, selectedVertices, "corner"));
+                    setStatusMsg("角頂点（独立ハンドル）にしました");
+                  }}
+                >
+                  ⟐ 独立角
+                </button>
+                <button
+                  className="btn"
+                  title="左右の接線を一直線に揃えてなめらかにする"
+                  onClick={() => {
+                    setScene(client.setPathNodeMode(singleSelected.id, selectedVertices, "smooth"));
+                    setStatusMsg("頂点をなめらかにしました");
+                  }}
+                >
+                  □ なめらか
+                </button>
+                <button
+                  className="btn"
+                  title="左右の接線を一直線かつ同じ長さに揃える（対称）"
+                  onClick={() => {
+                    setScene(
+                      client.setPathNodeMode(singleSelected.id, selectedVertices, "symmetric")
+                    );
+                    setStatusMsg("頂点を対称にしました");
+                  }}
+                >
+                  ○ 対称
+                </button>
+                <button
+                  className="btn"
+                  title="隣接頂点から自動で滑らかな接線を再計算（自動スムーズ）"
+                  onClick={() => {
+                    setScene(client.setPathNodeMode(singleSelected.id, selectedVertices, "auto"));
+                    setStatusMsg("自動スムーズを適用しました");
+                  }}
+                >
+                  ✦ 自動滑らか
+                </button>
+
+                <div className="divider-v" />
+
+                <button
+                  className="btn"
+                  title="選択セグメントを直線にする"
+                  onClick={() => {
+                    setScene(client.convertPathSegments(singleSelected.id, selectedVertices, false));
+                    setStatusMsg("セグメントを直線にしました");
+                  }}
+                >
+                  ╱ 直線化
+                </button>
+                <button
+                  className="btn"
+                  title="選択セグメントをベジエ曲線にする"
+                  onClick={() => {
+                    setScene(client.convertPathSegments(singleSelected.id, selectedVertices, true));
+                    setStatusMsg("セグメントを曲線にしました");
+                  }}
+                >
+                  ∿ 曲線化
+                </button>
+                <button
+                  className="btn"
+                  title="パスを閉じる / 開く"
+                  onClick={() => {
+                    setScene(client.togglePathClosed(singleSelected.id));
+                    setStatusMsg(singleSelected.closed ? "パスを開きました" : "パスを閉じました");
+                  }}
+                >
+                  {singleSelected.closed ? "⬡ 開く" : "⬡ 閉じる"}
+                </button>
+                <button
+                  className="btn"
+                  title="パスの向き（矢印・装飾の進行方向）を反転"
+                  onClick={() => {
+                    setScene(client.reversePath(singleSelected.id));
+                    setSelectedVertices([]);
+                    setStatusMsg("パスの向きを反転しました");
+                  }}
+                >
+                  ⇄ 反転
+                </button>
+              </div>
+              <div className="node-toolbar-hint">
+                {selectedVertices.length > 0
+                  ? `選択頂点: ${selectedVertices.length}個 — `
+                  : "全頂点が対象 — "}
+                曲線ダブルクリック: 頂点追加 / 曲線ドラッグ: 直接変形 / {ALT_KEY}ハンドル: 独立角 / Del: 頂点削除
+              </div>
+            </div>
+          )}
+
+          {tool === "node" &&
+            singleSelected &&
+            singleSelected.kind !== "path" &&
+            singleSelected.kind !== "richtext" &&
+            !singleSelected.locked && (
+              <div className="node-toolbar">
+                <div className="node-toolbar-row">
+                  <span style={{ fontSize: 12, color: "#e2e8f0" }}>
+                    この図形（{singleSelected.kind}）をベジエパスに変換すると頂点編集できます
+                  </span>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setScene(client.dispatch({ cmd: "convert_to_path" }));
+                      setStatusMsg("ベジエパスに変換しました（頂点編集可能）");
+                    }}
+                  >
+                    パスへ変換
+                  </button>
+                </div>
+              </div>
+            )}
 
           {/* Live Japanese IME + LaTeX Floating Math Overlay */}
           {editingTextNode && editorScreenPos && (
@@ -2407,8 +3503,140 @@ export const App: React.FC = () => {
             setScene(client.dispatch({ cmd: "convert_to_path" }));
             setTool("node");
           }}
+          onEnterNodeTool={() => setTool("node")}
+          onPathAction={(action) => {
+            if (!singleSelected || singleSelected.kind !== "path") return;
+            const id = singleSelected.id;
+            if (action.kind === "insert_midpoints") {
+              const res = client.insertPathNodesMidpoints(id, selectedVertices);
+              setScene(res);
+              if (res.insertedIndices?.length) setSelectedVertices(res.insertedIndices);
+              setStatusMsg("セグメント中点に頂点を追加しました");
+            } else if (action.kind === "delete_nodes") {
+              setScene(client.deletePathNodes(id, selectedVertices));
+              setSelectedVertices([]);
+              setStatusMsg("選択した頂点を削除しました");
+            } else if (action.kind === "set_mode") {
+              setScene(client.setPathNodeMode(id, selectedVertices, action.mode));
+              setStatusMsg(`頂点モードを「${action.mode}」へ変更しました`);
+            } else if (action.kind === "convert_segments") {
+              setScene(client.convertPathSegments(id, selectedVertices, action.toCurve));
+              setStatusMsg(
+                action.toCurve ? "セグメントを曲線にしました" : "セグメントを直線にしました"
+              );
+            } else if (action.kind === "toggle_closed") {
+              setScene(client.togglePathClosed(id));
+              setStatusMsg(singleSelected.closed ? "パスを開きました" : "パスを閉じました");
+            } else if (action.kind === "reverse") {
+              setScene(client.reversePath(id));
+              setSelectedVertices([]);
+              setStatusMsg("パスの向きを反転しました");
+            }
+          }}
+          selectedVertexCount={selectedVertices.length}
+          isNodeToolActive={tool === "node"}
           onBooleanOp={(op) => setScene(client.dispatch({ cmd: "boolean_op", op }))}
           onEditRichText={(node) => setEditingTextId(node.id)}
+          myParts={myParts}
+          onSaveMyPart={(name) => {
+            const payloadNodes = selectedNodes.map(({ render: _r, ...rest }) => rest);
+            if (payloadNodes.length === 0) return;
+            const part: CustomPart = {
+              id: `part-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              name,
+              nodes: payloadNodes,
+              createdAt: Date.now(),
+            };
+            const nextParts = [part, ...myParts];
+            setMyParts(nextParts);
+            void saveMyParts(nextParts);
+            setStatusMsg(`「${name}」をマイパーツに保存しました (${payloadNodes.length}部品)`);
+          }}
+          onInsertMyPart={(part) => {
+            const next = client.insertCustomComponent(part.name, part.nodes);
+            setScene(next);
+            setStatusMsg(`マイパーツ「${part.name}」をキャンバスに挿入しました`);
+          }}
+          onDeleteMyPart={(id) => {
+            const target = myParts.find((p) => p.id === id);
+            const nextParts = myParts.filter((p) => p.id !== id);
+            setMyParts(nextParts);
+            void saveMyParts(nextParts);
+            if (target) {
+              setStatusMsg(`マイパーツ「${target.name}」を削除しました`);
+            }
+          }}
+          onExportMyParts={() => {
+            void exportMyPartsJsonFile(myParts).then((ok) => {
+              if (ok) {
+                setStatusMsg(`マイパーツ ${myParts.length}件を JSON として書き出しました`);
+              }
+            });
+          }}
+          onImportMyParts={() => {
+            void importMyPartsJsonFile().then((imported) => {
+              if (!imported || imported.length === 0) return;
+              const existingIds = new Set(myParts.map((p) => p.id));
+              const merged = [
+                ...imported.filter((p) => !existingIds.has(p.id)),
+                ...myParts,
+              ];
+              setMyParts(merged);
+              void saveMyParts(merged);
+              setStatusMsg(
+                `マイパーツを読み込みました（追加 ${merged.length - myParts.length}件 / 合計 ${merged.length}件）`
+              );
+            });
+          }}
+          cjkFontStatus={cjkFontStatus}
+          onPickCjkFont={() => {
+            if (isTauriDesktop()) {
+              void pickNativeCjkFont()
+                .then((st) => {
+                  if (st) {
+                    setCjkFontStatus(st);
+                    setStatusMsg(`日本語アウトライン用フォント「${st.cjkName}」を読み込みました`);
+                  }
+                })
+                .catch((err) => {
+                  setStatusMsg(`フォント読込エラー: ${String(err)}`);
+                });
+            } else {
+              void pickWebFontFile().then(async (picked) => {
+                if (!picked) return;
+                if (client.loadFont("cjk", picked.bytes)) {
+                  await saveWebCjkFont(picked.name, picked.bytes);
+                  setCjkFontStatus({
+                    hasCjk: true,
+                    cjkName: picked.name,
+                    isCustom: true,
+                  });
+                  setStatusMsg(
+                    `日本語フォント「${picked.name}」を読み込み、ブラウザへ永続保存しました`
+                  );
+                } else {
+                  setStatusMsg(
+                    "このフォントファイルは解析できませんでした（.otf / .ttf / .ttc に対応）"
+                  );
+                }
+              });
+            }
+          }}
+          onResetCjkFont={() => {
+            if (isTauriDesktop()) {
+              void resetNativeCjkFont().then((st) => {
+                if (st) {
+                  setCjkFontStatus(st);
+                  setStatusMsg("日本語フォントを OS 標準の自動検出に戻しました");
+                }
+              });
+            } else {
+              client.clearCjkFont();
+              void clearWebCjkFont();
+              setCjkFontStatus({ hasCjk: false, cjkName: null, isCustom: false });
+              setStatusMsg("保存済みの日本語フォントを解除しました");
+            }
+          }}
         />
       </div>
 
@@ -2420,15 +3648,15 @@ export const App: React.FC = () => {
             {isDirty ? "● " : ""}
             {getCurrentFileName() || fileName}
           </strong>{" "}
-          ({isTauriDesktop() ? "macOS Native" : "Web Client"})
+          ({getPlatformLabel()})
         </span>
         <span>
           キャンバス: {(scene.doc.width / PX_PER_MM).toFixed(1)}×
           {(scene.doc.height / PX_PER_MM).toFixed(1)} mm (
           {Math.round(scene.doc.width / PX_PER_PT)}×
           {Math.round(scene.doc.height / PX_PER_PT)} pt) | X:{" "}
-          {Math.round(cursorWorld.x)}, Y: {Math.round(cursorWorld.y)} | 矢印:微調整 / ⌘G:グループ /
-          ⌥ドラッグ:複製
+          {Math.round(cursorWorld.x)}, Y: {Math.round(cursorWorld.y)} | 矢印:微調整 / {MOD_KEY}G:グループ /{" "}
+          {ALT_KEY}ドラッグ:複製
         </span>
       </footer>
     </div>
@@ -2442,6 +3670,8 @@ interface SelectionGizmosProps {
   accentColor: string;
   zoom: number;
   onStartEndpoint: (which: "p1" | "p2", e: React.PointerEvent) => void;
+  onStartBend: (e: React.PointerEvent) => void;
+  onResetBend: (e: React.MouseEvent) => void;
   onStartResize: (handle: string, e: React.PointerEvent) => void;
   onStartRotate: (e: React.PointerEvent) => void;
 }
@@ -2453,6 +3683,8 @@ const SelectionGizmos: React.FC<SelectionGizmosProps> = ({
   accentColor,
   zoom,
   onStartEndpoint,
+  onStartBend,
+  onResetBend,
   onStartResize,
   onStartRotate,
 }) => {
@@ -2465,11 +3697,55 @@ const SelectionGizmos: React.FC<SelectionGizmosProps> = ({
       singleNode.kind === "spring" ||
       singleNode.kind === "wave")
   ) {
+    const x1 = singleNode.x1 ?? 0;
+    const y1 = singleNode.y1 ?? 0;
+    const x2 = singleNode.x2 ?? 0;
+    const y2 = singleNode.y2 ?? 0;
+    const supportsBend = singleNode.kind === "spring" || singleNode.kind === "wave";
+    const curve = singleNode.curve ?? 0;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    const midX = (x1 + x2) * 0.5;
+    const midY = (y1 + y2) * 0.5;
+    const nx = len > 1e-3 ? -dy / len : 0;
+    const ny = len > 1e-3 ? dx / len : -1;
+    const bendX = midX + nx * curve;
+    const bendY = midY + ny * curve;
+    const dSz = hs * 1.25;
+
     return (
       <g>
+        {supportsBend && len > 6 && (
+          <>
+            {Math.abs(curve) > 0.5 && (
+              <line
+                x1={midX}
+                y1={midY}
+                x2={bendX}
+                y2={bendY}
+                stroke="#f59e0b"
+                strokeWidth={1.1 / zoom}
+                strokeDasharray={`${3 / zoom},${2.5 / zoom}`}
+                pointerEvents="none"
+              />
+            )}
+            <polygon
+              points={`${bendX},${bendY - dSz} ${bendX + dSz},${bendY} ${bendX},${bendY + dSz} ${bendX - dSz},${bendY}`}
+              fill="#fef3c7"
+              stroke="#d97706"
+              strokeWidth={1.5 / zoom}
+              style={{ cursor: "grab" }}
+              onPointerDown={onStartBend}
+              onDoubleClick={onResetBend}
+            >
+              <title>ドラッグで曲げる（Shift: 10px刻み / ダブルクリック: 直線に戻す）</title>
+            </polygon>
+          </>
+        )}
         <circle
-          cx={singleNode.x1 ?? 0}
-          cy={singleNode.y1 ?? 0}
+          cx={x1}
+          cy={y1}
           r={hs * 1.15}
           fill="#ffffff"
           stroke={accentColor}
@@ -2478,8 +3754,8 @@ const SelectionGizmos: React.FC<SelectionGizmosProps> = ({
           onPointerDown={(e) => onStartEndpoint("p1", e)}
         />
         <circle
-          cx={singleNode.x2 ?? 0}
-          cy={singleNode.y2 ?? 0}
+          cx={x2}
+          cy={y2}
           r={hs * 1.15}
           fill="#ffffff"
           stroke={accentColor}
@@ -2621,4 +3897,101 @@ function buildDraftBezierSvg(pts: BezierPoint[], cursor: { x: number; y: number 
   const last = pts[pts.length - 1];
   d += ` C ${last.outX} ${last.outY} ${cursor.x} ${cursor.y} ${cursor.x} ${cursor.y}`;
   return d;
+}
+
+function worldToNodeLocal(
+  wx: number,
+  wy: number,
+  bbox: BBox,
+  rotationDeg: number
+): { x: number; y: number } {
+  if (Math.abs(rotationDeg) < 0.01) return { x: wx, y: wy };
+  const cx = (bbox.minX + bbox.maxX) * 0.5;
+  const cy = (bbox.minY + bbox.maxY) * 0.5;
+  const rad = (-rotationDeg * Math.PI) / 180;
+  const dx = wx - cx;
+  const dy = wy - cy;
+  return {
+    x: cx + dx * Math.cos(rad) - dy * Math.sin(rad),
+    y: cy + dx * Math.sin(rad) + dy * Math.cos(rad),
+  };
+}
+
+function findClosestCubicT(
+  p0: BezierPoint,
+  p1: BezierPoint,
+  qx: number,
+  qy: number
+): number {
+  const evalPt = (t: number) => {
+    const mt = 1 - t;
+    return {
+      x:
+        mt * mt * mt * p0.x +
+        3 * mt * mt * t * p0.outX +
+        3 * mt * t * t * p1.inX +
+        t * t * t * p1.x,
+      y:
+        mt * mt * mt * p0.y +
+        3 * mt * mt * t * p0.outY +
+        3 * mt * t * t * p1.inY +
+        t * t * t * p1.y,
+    };
+  };
+  let bestT = 0.5;
+  let bestDistSq = Infinity;
+  const steps = 48;
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    const pt = evalPt(t);
+    const d2 = (pt.x - qx) * (pt.x - qx) + (pt.y - qy) * (pt.y - qy);
+    if (d2 < bestDistSq) {
+      bestDistSq = d2;
+      bestT = t;
+    }
+  }
+  let span = 1 / steps;
+  for (let iter = 0; iter < 5; iter++) {
+    const candA = Math.max(0.02, bestT - span * 0.5);
+    const candB = Math.min(0.98, bestT + span * 0.5);
+    const pa = evalPt(candA);
+    const pb = evalPt(candB);
+    const da = (pa.x - qx) * (pa.x - qx) + (pa.y - qy) * (pa.y - qy);
+    const db = (pb.x - qx) * (pb.x - qx) + (pb.y - qy) * (pb.y - qy);
+    if (da < bestDistSq) {
+      bestDistSq = da;
+      bestT = candA;
+    }
+    if (db < bestDistSq) {
+      bestDistSq = db;
+      bestT = candB;
+    }
+    span *= 0.5;
+  }
+  return Math.max(0.02, Math.min(0.98, bestT));
+}
+
+function getEffectiveGradientStops(style: ShapeStyle): GradientStop[] {
+  if (style.gradStops && style.gradStops.length >= 2) {
+    return [...style.gradStops].sort((a, b) => a.offset - b.offset);
+  }
+  return [
+    { offset: 0, color: style.fillColor || "#dbeafe", opacity: 1 },
+    { offset: 1, color: style.fillColor2 || "#3b82f6", opacity: 1 },
+  ];
+}
+
+function getLinearGradientCoords(style: ShapeStyle): {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+} {
+  const rad = ((style.gradAngle ?? 45) * Math.PI) / 180;
+  const cx = style.gradCenterX ?? 0.5;
+  const cy = style.gradCenterY ?? 0.5;
+  const r = Math.max(0.05, Math.min(2.0, style.gradRadius ?? 0.5));
+  const dx = Math.cos(rad) * r;
+  const dy = Math.sin(rad) * r;
+  return { x1: cx - dx, y1: cy - dy, x2: cx + dx, y2: cy + dy };
 }

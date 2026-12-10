@@ -141,11 +141,16 @@ pub enum AccentKind {
     Hat,
     WideHat,
     Check,
+    Breve,
+    Acute,
+    Grave,
+    MathRing,
     Bar,
     Overline,
     Underline,
     Dot,
     Ddot,
+    Dddot,
     Tilde,
     WideTilde,
     Overbrace,
@@ -704,6 +709,36 @@ impl Parser {
                         base: Box::new(self.parse_group_or_atom()),
                     })
                 }
+                "dddot" => {
+                    return Some(MathNode::Accent {
+                        kind: AccentKind::Dddot,
+                        base: Box::new(self.parse_group_or_atom()),
+                    })
+                }
+                "breve" => {
+                    return Some(MathNode::Accent {
+                        kind: AccentKind::Breve,
+                        base: Box::new(self.parse_group_or_atom()),
+                    })
+                }
+                "acute" => {
+                    return Some(MathNode::Accent {
+                        kind: AccentKind::Acute,
+                        base: Box::new(self.parse_group_or_atom()),
+                    })
+                }
+                "grave" => {
+                    return Some(MathNode::Accent {
+                        kind: AccentKind::Grave,
+                        base: Box::new(self.parse_group_or_atom()),
+                    })
+                }
+                "mathring" => {
+                    return Some(MathNode::Accent {
+                        kind: AccentKind::MathRing,
+                        base: Box::new(self.parse_group_or_atom()),
+                    })
+                }
                 "tilde" => {
                     return Some(MathNode::Accent {
                         kind: AccentKind::Tilde,
@@ -879,7 +914,7 @@ impl Parser {
                         inner: Box::new(self.parse_group_or_atom()),
                     });
                 }
-                "mathbb" => {
+                "mathbb" | "mathbbm" | "mathds" => {
                     return Some(MathNode::Styled {
                         font: MathFontStyle::Blackboard,
                         inner: Box::new(self.parse_group_or_atom()),

@@ -4,6 +4,7 @@ use phidraw_math::{layout_rich_text_with_fonts, FontSet, MacroTable, RichTextLay
 
 use crate::model::{
     ArcMode, ArrowKind, BezierNodeMode, BezierPoint, Document, FillKind, Node, NodeKind,
+    StrokeDecoKind,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -234,52 +235,84 @@ pub fn render_node_geometry_with_fonts(
             let r = r.abs().max(1.0);
             let a0 = start_deg * PI / 180.0;
             let a1 = end_deg * PI / 180.0;
-            let steps = 40usize;
-            let mut poly = Vec::with_capacity(steps + 3);
+            let steps = 56usize;
+            let mut base_poly = Vec::with_capacity(steps + 3);
             for i in 0..=steps {
                 let t = a0 + (a1 - a0) * (i as f32 / steps as f32);
-                poly.push((cx + r * t.cos(), cy + r * t.sin()));
+                base_poly.push((cx + r * t.cos(), cy + r * t.sin()));
             }
-            let mut d = String::new();
-            for (idx, &(px, py)) in poly.iter().enumerate() {
-                if idx == 0 {
-                    d.push_str(&format!("M {:.2} {:.2}", px, py));
-                } else {
-                    d.push_str(&format!(" L {:.2} {:.2}", px, py));
-                }
+            let closed = !matches!(mode, ArcMode::Open);
+            if !closed && node.style.deco_kind != StrokeDecoKind::None {
+                let poly = decorate_spine_polyline(
+                    &base_poly,
+                    node.style.deco_kind,
+                    node.style.deco_count,
+                    node.style.deco_amplitude,
+                    0.0,
+                );
+                let d = polyline_to_svg_path(&poly, false);
+                let arrows = build_polyline_arrows(&base_poly, &node.style);
+                let bbox = BBox::from_points(&poly).expand(node.style.stroke_width);
+                return RenderedGeometry {
+                    main_path: Some(d),
+                    closed: false,
+                    arrows,
+                    text_layout: None,
+                    bbox,
+                    polyline: poly,
+                };
             }
-            let closed = match mode {
-                ArcMode::Open => false,
+            let mut d = polyline_to_svg_path(&base_poly, false);
+            match mode {
+                ArcMode::Open => {}
                 ArcMode::Pie => {
                     d.push_str(&format!(" L {:.2} {:.2} Z", cx, cy));
-                    poly.push((*cx, *cy));
-                    poly.push(poly[0]);
-                    true
+                    base_poly.push((*cx, *cy));
+                    base_poly.push(base_poly[0]);
                 }
                 ArcMode::Chord => {
                     d.push_str(" Z");
-                    poly.push(poly[0]);
-                    true
+                    base_poly.push(base_poly[0]);
                 }
-            };
+            }
             let arrows = if !closed {
-                build_polyline_arrows(&poly, &node.style)
+                build_polyline_arrows(&base_poly, &node.style)
             } else {
                 Vec::new()
             };
-            let bbox = BBox::from_points(&poly);
+            let bbox = BBox::from_points(&base_poly);
             RenderedGeometry {
                 main_path: Some(d),
                 closed,
                 arrows,
                 text_layout: None,
                 bbox,
-                polyline: poly,
+                polyline: base_poly,
             }
         }
         NodeKind::Line { x1, y1, x2, y2 } => {
             let poly = vec![(*x1, *y1), (*x2, *y2)];
             let sw = node.style.stroke_width;
+            if node.style.deco_kind != StrokeDecoKind::None {
+                let dec = decorate_spine_polyline(
+                    &poly,
+                    node.style.deco_kind,
+                    node.style.deco_count,
+                    node.style.deco_amplitude,
+                    6.0,
+                );
+                let d = polyline_to_svg_path(&dec, false);
+                let arrows = build_polyline_arrows(&poly, &node.style);
+                let bbox = BBox::from_points(&dec).expand(sw * 1.5);
+                return RenderedGeometry {
+                    main_path: Some(d),
+                    closed: false,
+                    arrows,
+                    text_layout: None,
+                    bbox,
+                    polyline: dec,
+                };
+            }
             let (sx, sy, ex, ey) = trim_line_for_arrows(*x1, *y1, *x2, *y2, &node.style, sw);
             let d = format!("M {:.2} {:.2} L {:.2} {:.2}", sx, sy, ex, ey);
             let arrows = build_polyline_arrows(&poly, &node.style);
@@ -302,10 +335,12 @@ pub fn render_node_geometry_with_fonts(
             amplitude,
             lead,
             helical,
+            curve,
         } => {
-            let poly = generate_spring_polyline(*x1, *y1, *x2, *y2, *coils, *amplitude, *lead, *helical);
+            let spine = sample_quadratic_spine(*x1, *y1, *x2, *y2, *curve);
+            let poly = generate_spring_along_spine(&spine, *coils, *amplitude, *lead, *helical);
             let d = polyline_to_svg_path(&poly, false);
-            let arrows = build_polyline_arrows(&poly, &node.style);
+            let arrows = build_polyline_arrows(&spine, &node.style);
             let bbox = BBox::from_points(&poly).expand(node.style.stroke_width);
             RenderedGeometry {
                 main_path: Some(d),
@@ -323,10 +358,12 @@ pub fn render_node_geometry_with_fonts(
             y2,
             wavelengths,
             amplitude,
+            curve,
         } => {
-            let poly = generate_wave_polyline(*x1, *y1, *x2, *y2, *wavelengths, *amplitude);
+            let spine = sample_quadratic_spine(*x1, *y1, *x2, *y2, *curve);
+            let poly = generate_wave_along_spine(&spine, *wavelengths, *amplitude);
             let d = polyline_to_svg_path(&poly, false);
-            let arrows = build_polyline_arrows(&poly, &node.style);
+            let arrows = build_polyline_arrows(&spine, &node.style);
             let bbox = BBox::from_points(&poly).expand(node.style.stroke_width);
             RenderedGeometry {
                 main_path: Some(d),
@@ -346,6 +383,32 @@ pub fn render_node_geometry_with_fonts(
                     text_layout: None,
                     bbox: BBox::default(),
                     polyline: Vec::new(),
+                };
+            }
+            if node.style.deco_kind != StrokeDecoKind::None && points.len() >= 2 {
+                let base_poly = flatten_bezier_points(points, *closed, 24);
+                let lead = if *closed { 0.0 } else { 4.0 };
+                let dec = decorate_spine_polyline(
+                    &base_poly,
+                    node.style.deco_kind,
+                    node.style.deco_count,
+                    node.style.deco_amplitude,
+                    lead,
+                );
+                let d = polyline_to_svg_path(&dec, *closed);
+                let arrows = if !*closed {
+                    build_polyline_arrows(&base_poly, &node.style)
+                } else {
+                    Vec::new()
+                };
+                let bbox = BBox::from_points(&dec).expand(node.style.stroke_width);
+                return RenderedGeometry {
+                    main_path: Some(d),
+                    closed: *closed,
+                    arrows,
+                    text_layout: None,
+                    bbox,
+                    polyline: dec,
                 };
             }
             let d = bezier_points_to_svg(points, *closed);
@@ -613,6 +676,236 @@ fn make_arrow_primitive(
     }
 }
 
+/// Samples a quadratic Bézier arch between `(x1, y1)` and `(x2, y2)` whose midpoint
+/// sits at perpendicular sagitta offset `curve` px from the straight chord midpoint.
+pub fn sample_quadratic_spine(x1: f32, y1: f32, x2: f32, y2: f32, curve: f32) -> Vec<(f32, f32)> {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let chord = (dx * dx + dy * dy).sqrt();
+    if chord < 1.0 || curve.abs() < 0.25 {
+        return vec![(x1, y1), (x2, y2)];
+    }
+    let nx = -dy / chord;
+    let ny = dx / chord;
+    let mx = (x1 + x2) * 0.5;
+    let my = (y1 + y2) * 0.5;
+    // Control point C = M + 2 * curve * N places B(0.5) exactly at M + curve * N
+    let cx = mx + nx * (2.0 * curve);
+    let cy = my + ny * (2.0 * curve);
+    let steps = 48usize;
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let mt = 1.0 - t;
+        let px = mt * mt * x1 + 2.0 * mt * t * cx + t * t * x2;
+        let py = mt * mt * y1 + 2.0 * mt * t * cy + t * t * y2;
+        pts.push((px, py));
+    }
+    pts
+}
+
+struct ArcLengthSpine {
+    pts: Vec<(f32, f32)>,
+    cum: Vec<f32>,
+    tangents: Vec<(f32, f32)>,
+    total_len: f32,
+}
+
+impl ArcLengthSpine {
+    fn from_points(raw: &[(f32, f32)]) -> Option<Self> {
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(raw.len());
+        for &p in raw {
+            if let Some(&last) = pts.last() {
+                if (p.0 - last.0).hypot(p.1 - last.1) < 1e-4 {
+                    continue;
+                }
+            }
+            pts.push(p);
+        }
+        if pts.len() < 2 {
+            return None;
+        }
+        let mut cum = Vec::with_capacity(pts.len());
+        cum.push(0.0);
+        let mut acc = 0.0f32;
+        for w in pts.windows(2) {
+            acc += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+            cum.push(acc);
+        }
+        if acc < 1.0 {
+            return None;
+        }
+
+        // Smooth per-vertex unit tangents so normal frames remain continuous along curves
+        let n = pts.len();
+        let mut tangents = Vec::with_capacity(n);
+        for i in 0..n {
+            let (tx, ty) = if i == 0 {
+                (pts[1].0 - pts[0].0, pts[1].1 - pts[0].1)
+            } else if i == n - 1 {
+                (pts[n - 1].0 - pts[n - 2].0, pts[n - 1].1 - pts[n - 2].1)
+            } else {
+                (pts[i + 1].0 - pts[i - 1].0, pts[i + 1].1 - pts[i - 1].1)
+            };
+            let l = tx.hypot(ty).max(1e-5);
+            tangents.push((tx / l, ty / l));
+        }
+
+        Some(Self {
+            pts,
+            cum,
+            tangents,
+            total_len: acc,
+        })
+    }
+
+    /// Samples `(position, unit_tangent, unit_normal)` at arc length `s` in `[0, total_len]`.
+    fn sample(&self, s: f32) -> ((f32, f32), (f32, f32), (f32, f32)) {
+        let s = s.clamp(0.0, self.total_len);
+        let idx = match self.cum.binary_search_by(|v| {
+            v.partial_cmp(&s).unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            Ok(i) => i.min(self.pts.len() - 2),
+            Err(i) => i.saturating_sub(1).min(self.pts.len() - 2),
+        };
+        let s0 = self.cum[idx];
+        let s1 = self.cum[idx + 1];
+        let t = if (s1 - s0) > 1e-5 {
+            ((s - s0) / (s1 - s0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p0 = self.pts[idx];
+        let p1 = self.pts[idx + 1];
+        let pos = (p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
+
+        let t0 = self.tangents[idx];
+        let t1 = self.tangents[idx + 1];
+        let tx = t0.0 + (t1.0 - t0.0) * t;
+        let ty = t0.1 + (t1.1 - t0.1) * t;
+        let tl = tx.hypot(ty).max(1e-5);
+        let tangent = (tx / tl, ty / tl);
+        let normal = (-tangent.1, tangent.0);
+        (pos, tangent, normal)
+    }
+}
+
+pub fn decorate_spine_polyline(
+    spine: &[(f32, f32)],
+    deco: StrokeDecoKind,
+    count: f32,
+    amplitude: f32,
+    lead: f32,
+) -> Vec<(f32, f32)> {
+    match deco {
+        StrokeDecoKind::None => spine.to_vec(),
+        StrokeDecoKind::Wave => generate_wave_along_spine(spine, count, amplitude),
+        StrokeDecoKind::Spring => {
+            generate_spring_along_spine(spine, count.round().max(1.0) as u32, amplitude, lead, false)
+        }
+        StrokeDecoKind::Gluon => {
+            generate_spring_along_spine(spine, count.round().max(1.0) as u32, amplitude, lead, true)
+        }
+    }
+}
+
+/// Generates a mechanical zigzag spring or helical QCD gluon coil along an arbitrary smooth 2D spine.
+pub fn generate_spring_along_spine(
+    spine_pts: &[(f32, f32)],
+    coils: u32,
+    amplitude: f32,
+    lead: f32,
+    helical: bool,
+) -> Vec<(f32, f32)> {
+    let Some(spine) = ArcLengthSpine::from_points(spine_pts) else {
+        return spine_pts.to_vec();
+    };
+    let len = spine.total_len;
+    if len < 2.0 {
+        return spine_pts.to_vec();
+    }
+
+    let eff_lead = lead.min(len * 0.25).max(0.0);
+    let body_len = (len - 2.0 * eff_lead).max(1.0);
+    let n_coils = coils.clamp(1, 64);
+
+    let mut pts = Vec::new();
+    let (p_start, _, _) = spine.sample(0.0);
+    pts.push(p_start);
+
+    if eff_lead > 0.5 {
+        let lead_steps = 4usize;
+        for i in 1..=lead_steps {
+            let (p, _, _) = spine.sample(eff_lead * (i as f32 / lead_steps as f32));
+            pts.push(p);
+        }
+    }
+
+    if helical {
+        let samples = (n_coils * 20) as usize;
+        let lobe_back = (body_len / (n_coils as f32)) * 0.42;
+        for i in 0..=samples {
+            let u = i as f32 / samples as f32;
+            let phase = u * (n_coils as f32) * 2.0 * PI;
+            let s_eval = eff_lead + u * body_len
+                - lobe_back * phase.sin() * (1.0 - (2.0 * u - 1.0).powi(8));
+            let perp = amplitude * (1.0 - phase.cos()) * 0.5 - amplitude * 0.5;
+            let (pos, _, nrm) = spine.sample(s_eval);
+            pts.push((pos.0 + nrm.0 * perp, pos.1 + nrm.1 * perp));
+        }
+    } else {
+        let half_turns = n_coils * 2;
+        for k in 0..half_turns {
+            let u = (k as f32 + 0.5) / (half_turns as f32);
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let s_k = eff_lead + u * body_len;
+            let (pos, _, nrm) = spine.sample(s_k);
+            pts.push((pos.0 + nrm.0 * (sign * amplitude), pos.1 + nrm.1 * (sign * amplitude)));
+        }
+        let (p_body_end, _, _) = spine.sample(eff_lead + body_len);
+        pts.push(p_body_end);
+    }
+
+    if eff_lead > 0.5 {
+        let lead_steps = 4usize;
+        for i in 1..=lead_steps {
+            let s = eff_lead + body_len + eff_lead * (i as f32 / lead_steps as f32);
+            let (p, _, _) = spine.sample(s);
+            pts.push(p);
+        }
+    } else if let Some(last) = pts.last_mut() {
+        let (p_end, _, _) = spine.sample(len);
+        *last = p_end;
+    }
+    pts
+}
+
+/// Generates a smooth sinusoidal photon wave along an arbitrary 2D spine curve.
+pub fn generate_wave_along_spine(
+    spine_pts: &[(f32, f32)],
+    wavelengths: f32,
+    amplitude: f32,
+) -> Vec<(f32, f32)> {
+    let Some(spine) = ArcLengthSpine::from_points(spine_pts) else {
+        return spine_pts.to_vec();
+    };
+    let len = spine.total_len;
+    if len < 2.0 {
+        return spine_pts.to_vec();
+    }
+    let wl = wavelengths.clamp(0.5, 64.0);
+    let samples = ((wl * 24.0) as usize).clamp(32, 900);
+    let mut pts = Vec::with_capacity(samples + 1);
+    for i in 0..=samples {
+        let u = i as f32 / samples as f32;
+        let s = u * len;
+        let perp = -amplitude * (u * wl * 2.0 * PI).sin();
+        let (pos, _, nrm) = spine.sample(s);
+        pts.push((pos.0 + nrm.0 * perp, pos.1 + nrm.1 * perp));
+    }
+    pts
+}
+
 pub fn generate_spring_polyline(
     x1: f32,
     y1: f32,
@@ -623,57 +916,7 @@ pub fn generate_spring_polyline(
     lead: f32,
     helical: bool,
 ) -> Vec<(f32, f32)> {
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 2.0 {
-        return vec![(x1, y1), (x2, y2)];
-    }
-    let ux = dx / len;
-    let uy = dy / len;
-    let nx = -uy;
-    let ny = ux;
-
-    let eff_lead = lead.min(len * 0.25).max(0.0);
-    let body_len = (len - 2.0 * eff_lead).max(1.0);
-    let n_coils = coils.clamp(1, 64);
-
-    let mut pts = Vec::new();
-    pts.push((x1, y1));
-    if eff_lead > 0.5 {
-        pts.push((x1 + ux * eff_lead, y1 + uy * eff_lead));
-    }
-
-    if helical {
-        // Curly helical spring / Feynman gluon propagator loop
-        let samples = (n_coils * 20) as usize;
-        let lobe_back = (body_len / (n_coils as f32)) * 0.42;
-        for i in 0..=samples {
-            let u = i as f32 / samples as f32;
-            let phase = u * (n_coils as f32) * 2.0 * PI;
-            let along = eff_lead + u * body_len - lobe_back * phase.sin() * (1.0 - (2.0 * u - 1.0).powi(8));
-            let perp = amplitude * (1.0 - phase.cos()) * 0.5 - amplitude * 0.5;
-            pts.push((x1 + ux * along + nx * perp, y1 + uy * along + ny * perp));
-        }
-    } else {
-        // Crisp mechanical zig-zag spring
-        let half_turns = n_coils * 2;
-        for k in 0..half_turns {
-            let u = (k as f32 + 0.5) / (half_turns as f32);
-            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-            let along = eff_lead + u * body_len;
-            let perp = sign * amplitude;
-            pts.push((x1 + ux * along + nx * perp, y1 + uy * along + ny * perp));
-        }
-        pts.push((x1 + ux * (eff_lead + body_len), y1 + uy * (eff_lead + body_len)));
-    }
-
-    if eff_lead > 0.5 {
-        pts.push((x2, y2));
-    } else if let Some(last) = pts.last_mut() {
-        *last = (x2, y2);
-    }
-    pts
+    generate_spring_along_spine(&[(x1, y1), (x2, y2)], coils, amplitude, lead, helical)
 }
 
 pub fn generate_wave_polyline(
@@ -684,26 +927,7 @@ pub fn generate_wave_polyline(
     wavelengths: f32,
     amplitude: f32,
 ) -> Vec<(f32, f32)> {
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let len = (dx * dx + dy * dy).sqrt();
-    if len < 2.0 {
-        return vec![(x1, y1), (x2, y2)];
-    }
-    let ux = dx / len;
-    let uy = dy / len;
-    let nx = -uy;
-    let ny = ux;
-    let wl = wavelengths.clamp(0.5, 64.0);
-    let samples = ((wl * 24.0) as usize).clamp(24, 800);
-    let mut pts = Vec::with_capacity(samples + 1);
-    for i in 0..=samples {
-        let u = i as f32 / samples as f32;
-        let along = u * len;
-        let perp = -amplitude * (u * wl * 2.0 * PI).sin();
-        pts.push((x1 + ux * along + nx * perp, y1 + uy * along + ny * perp));
-    }
-    pts
+    generate_wave_along_spine(&[(x1, y1), (x2, y2)], wavelengths, amplitude)
 }
 
 pub fn polyline_to_svg_path(pts: &[(f32, f32)], closed: bool) -> String {

@@ -90,7 +90,12 @@ impl<'a> LayoutCtx<'a> {
     }
 
     fn axis(self) -> f32 {
-        0.26 * self.fs()
+        let axis_em = self
+            .fonts
+            .and_then(|f| f.math.as_ref())
+            .map(|mf| mf.math_axis_em())
+            .unwrap_or(0.26);
+        axis_em * self.fs()
     }
 }
 
@@ -99,6 +104,12 @@ struct MathBox {
     width: f32,
     ascent: f32,
     descent: f32,
+    /// Actual ink top above baseline (e.g. `~0.44em` for `x`, `~0.70em` for `H`), used for exact accent placement.
+    tight_ascent: f32,
+    /// Actual ink bottom below baseline (e.g. `~0.01em` for `x`, `~0.19em` for `p`), used for underbars/underbraces.
+    tight_descent: f32,
+    /// OpenType `MATH` horizontal top-accent anchor X coordinate (when base is a single glyph or accented glyph).
+    top_accent_x: Option<f32>,
     italic_corr: f32,
     class: Option<AtomClass>,
     glyphs: Vec<PositionedGlyph>,
@@ -106,6 +117,22 @@ struct MathBox {
 }
 
 impl MathBox {
+    fn effective_tight_ascent(&self) -> f32 {
+        if self.tight_ascent > 1e-3 {
+            self.tight_ascent
+        } else {
+            self.ascent
+        }
+    }
+
+    fn effective_tight_descent(&self) -> f32 {
+        if self.tight_descent > 1e-3 {
+            self.tight_descent
+        } else {
+            self.descent
+        }
+    }
+
     fn translate(&mut self, dx: f32, dy: f32) {
         for g in &mut self.glyphs {
             g.x += dx;
@@ -115,6 +142,9 @@ impl MathBox {
             for p in &mut self.paths {
                 p.d = translate_svg_path(&p.d, dx, dy);
             }
+        }
+        if let Some(ref mut ax) = self.top_accent_x {
+            *ax += dx;
         }
     }
 
@@ -316,6 +346,7 @@ fn layout_plain_text_run(
             }]
         },
         paths: Vec::new(),
+        ..MathBox::default()
     }
 }
 
@@ -384,18 +415,17 @@ fn layout_node(node: &MathNode, ctx: LayoutCtx) -> MathBox {
                     fill: false,
                     color: Some("#ef4444".to_string()),
                 }],
+                ..MathBox::default()
             }
         }
         MathNode::Space(em) => MathBox {
             width: (em * fs).max(-fs * 0.5),
-            ascent: 0.0,
-            descent: 0.0,
-            italic_corr: 0.0,
-            class: None,
-            glyphs: Vec::new(),
-            paths: Vec::new(),
+            ..MathBox::default()
         },
         MathNode::Row(items) => {
+            if items.len() == 1 {
+                return layout_node(&items[0], ctx);
+            }
             let mut out = MathBox::default();
             let mut x = 0.0f32;
             let mut prev_cls: Option<AtomClass> = None;
@@ -414,6 +444,8 @@ fn layout_node(node: &MathNode, ctx: LayoutCtx) -> MathBox {
                 }
                 out.ascent = out.ascent.max(b.ascent);
                 out.descent = out.descent.max(b.descent);
+                out.tight_ascent = out.tight_ascent.max(b.effective_tight_ascent());
+                out.tight_descent = out.tight_descent.max(b.effective_tight_descent());
                 out.italic_corr = b.italic_corr;
                 let w = b.width;
                 out.merge(b, x, 0.0);
@@ -451,20 +483,48 @@ fn layout_node(node: &MathNode, ctx: LayoutCtx) -> MathBox {
 
             let mut width = 0.0f32;
             let mut last_ic = 0.0f32;
+            let mut tight_ascent = 0.0f32;
+            let mut tight_descent = 0.0f32;
+            let mut single_accent_x = None;
+            let char_count = mapped_text.chars().count();
+
             for ch in mapped_text.chars() {
-                let (fallback_w, ic) = char_metrics(ch, use_italic);
+                let (fallback_w, fallback_ic) = char_metrics(ch, use_italic);
                 let cw = ctx
                     .fonts
                     .and_then(|f| f.measure_char_em(ch, role, use_italic, use_bold))
                     .unwrap_or(fallback_w);
+
+                if let Some((ta_em, td_em, accent_x_em, font_ic_em)) = ctx
+                    .fonts
+                    .and_then(|f| f.symbol_accent_metrics_em(ch, role, use_italic, use_bold))
+                {
+                    tight_ascent = tight_ascent.max(ta_em * fs);
+                    tight_descent = tight_descent.max(td_em * fs);
+                    if char_count == 1 {
+                        single_accent_x = accent_x_em.map(|ax| ax * fs);
+                    }
+                    last_ic = if font_ic_em > 0.0 {
+                        font_ic_em * fs
+                    } else {
+                        fallback_ic * fs
+                    };
+                } else {
+                    let (est_a, est_d) = estimate_char_tight_height_em(ch);
+                    tight_ascent = tight_ascent.max(est_a * fs);
+                    tight_descent = tight_descent.max(est_d * fs);
+                    last_ic = fallback_ic * fs;
+                }
                 width += cw * fs;
-                last_ic = ic * fs;
             }
 
             MathBox {
                 width,
-                ascent: fs * 0.74,
-                descent: fs * 0.20,
+                ascent: tight_ascent.max(fs * 0.74),
+                descent: tight_descent.max(fs * 0.20),
+                tight_ascent,
+                tight_descent,
+                top_accent_x: single_accent_x,
                 italic_corr: last_ic,
                 class: Some(*class),
                 glyphs: vec![PositionedGlyph {
@@ -493,6 +553,9 @@ fn layout_node(node: &MathNode, ctx: LayoutCtx) -> MathBox {
                 width,
                 ascent: fs * 0.74,
                 descent: fs * 0.18,
+                tight_ascent: fs * 0.68,
+                tight_descent: fs * 0.05,
+                top_accent_x: None,
                 italic_corr: 0.0,
                 class: Some(AtomClass::Op),
                 glyphs: vec![PositionedGlyph {
@@ -550,6 +613,46 @@ fn layout_large_op(kind: LargeOpKind, ctx: LayoutCtx) -> MathBox {
     let fs = ctx.fs();
     let is_disp = ctx.style == MathStyle::Display;
     let axis = ctx.axis();
+
+    // Prefer authentic OpenType MATH glyphs (Text & Display variants) from bundled Latin Modern Math
+    if let Some(mf) = ctx.fonts.and_then(|f| f.math.as_ref()) {
+        let ch = match kind {
+            LargeOpKind::Sum => '∑',
+            LargeOpKind::Prod => '∏',
+            LargeOpKind::Coprod => '∐',
+            LargeOpKind::Int => '∫',
+            LargeOpKind::Iint => '∬',
+            LargeOpKind::Iiint => '∭',
+            LargeOpKind::Oint => '∮',
+            LargeOpKind::BigCup => '⋃',
+            LargeOpKind::BigCap => '⋂',
+            LargeOpKind::BigOplus => '⨁',
+            LargeOpKind::BigOtimes => '⨂',
+        };
+        if let Some(r) = mf.render_large_op(ch, is_disp, fs, axis) {
+            let paths = r
+                .paths
+                .into_iter()
+                .map(|d| VectorPath {
+                    d,
+                    stroke_width: 0.0,
+                    fill: true,
+                    color: None,
+                })
+                .collect();
+            return MathBox {
+                width: r.width,
+                ascent: r.ascent.max(fs * 0.72),
+                descent: r.descent.max(fs * 0.20),
+                italic_corr: r.italic_corr,
+                class: Some(AtomClass::Op),
+                glyphs: Vec::new(),
+                paths,
+                ..MathBox::default()
+            };
+        }
+    }
+
     let half_h = if is_disp { fs * 0.82 } else { fs * 0.56 };
     let top = -axis - half_h;
     let bot = -axis + half_h;
@@ -678,6 +781,7 @@ fn layout_large_op(kind: LargeOpKind, ctx: LayoutCtx) -> MathBox {
         class: Some(AtomClass::Op),
         glyphs,
         paths,
+        ..MathBox::default()
     }
 }
 
@@ -741,6 +845,7 @@ fn layout_scripts(
             class: base.class,
             glyphs: Vec::new(),
             paths: Vec::new(),
+            ..MathBox::default()
         };
         let base_x = (max_w - base.width) * 0.5;
         let base_a = base.ascent;
@@ -773,9 +878,19 @@ fn layout_scripts(
         }
     );
 
-    let sup_x = base.width + base.italic_corr + fs * 0.03;
+    let has_otf_math = ctx.fonts.and_then(|f| f.math.as_ref()).is_some();
+    let sup_x = if is_integral && has_otf_math {
+        // In OpenType MATH, integral advance width already reaches the top-right curl
+        base.width + fs * 0.02
+    } else {
+        base.width + base.italic_corr + fs * 0.03
+    };
     let sub_x = if is_integral {
-        (base.width - fs * 0.10).max(0.0)
+        if has_otf_math && base.italic_corr > 0.0 {
+            (base.width - base.italic_corr * 0.78).max(base.width * 0.36)
+        } else {
+            (base.width - fs * 0.10).max(0.0)
+        }
     } else {
         base.width + fs * 0.02
     };
@@ -789,7 +904,11 @@ fn layout_scripts(
     };
 
     let mut y_sub = if let Some(ref sb) = sub_box {
-        let shift = (base.descent + sup_fs * 0.16).max(fs * 0.22);
+        let shift = if is_integral && has_otf_math {
+            (base.descent - sup_fs * 0.04).max(fs * 0.22)
+        } else {
+            (base.descent + sup_fs * 0.16).max(fs * 0.22)
+        };
         shift.max(sb.ascent - ctx.axis() * 0.8)
     } else {
         0.0
@@ -820,6 +939,7 @@ fn layout_scripts(
         class: cls,
         glyphs: Vec::new(),
         paths: Vec::new(),
+        ..MathBox::default()
     };
     out.merge(base, 0.0, 0.0);
 
@@ -884,6 +1004,7 @@ fn layout_frac(
         class: Some(AtomClass::Ord),
         glyphs: Vec::new(),
         paths: Vec::new(),
+        ..MathBox::default()
     };
 
     let num_x = (total_w - num.width) * 0.5;
@@ -913,6 +1034,77 @@ fn layout_frac(
 fn layout_sqrt(index_node: Option<&MathNode>, radicand_node: &MathNode, ctx: LayoutCtx) -> MathBox {
     let fs = ctx.fs();
     let rad = layout_node(radicand_node, ctx);
+
+    // Prefer authentic OpenType MATH radical glyph + flush vinculum bar from Latin Modern Math
+    if let Some(mf) = ctx.fonts.and_then(|f| f.math.as_ref()) {
+        let rule_t = (mf.math_radical_rule_em() * fs).max(0.75);
+        let gap = if ctx.style == MathStyle::Display {
+            fs * 0.13
+        } else {
+            fs * 0.09
+        };
+        let want_top = -rad.ascent - gap - rule_t;
+        let want_bot = rad.descent + fs * 0.05;
+        if let Some(surd) = mf.render_vert_stretch('√', want_top, want_bot, fs) {
+            let mut out = MathBox::default();
+            let surd_w = surd.width.max(surd.right_x);
+            let total_h = (surd.bottom_y - surd.top_y).max(fs * 0.7);
+            let mut left_offset = 0.0f32;
+
+            if let Some(idx_n) = index_node {
+                let mut idx_ctx = ctx;
+                idx_ctx.style = MathStyle::ScriptScript;
+                let idx_box = layout_node(idx_n, idx_ctx);
+                let idx_x = fs * 0.04;
+                let overlap = surd_w * 0.52;
+                left_offset = (idx_x + idx_box.width - overlap).max(0.0);
+                let idx_y = surd.top_y + total_h * 0.44;
+                out.ascent = out.ascent.max(-idx_y + idx_box.ascent);
+                out.merge(idx_box, idx_x, idx_y);
+            }
+
+            let sx = left_offset;
+            let bar_x0 = sx + (surd.right_x - rule_t * 0.55).max(surd_w * 0.7);
+            let rad_x = sx + surd_w + fs * 0.03;
+            let rad_end_x = rad_x + rad.width + fs * 0.08;
+
+            for d in surd.paths {
+                let shifted = if sx.abs() > 1e-4 {
+                    translate_svg_path(&d, sx, 0.0)
+                } else {
+                    d
+                };
+                out.paths.push(VectorPath {
+                    d: shifted,
+                    stroke_width: 0.0,
+                    fill: true,
+                    color: None,
+                });
+            }
+
+            // Flush filled horizontal vinculum bar joining the top-right corner of the surd seamlessly
+            let bar_top = surd.top_y;
+            let bar_bot = surd.top_y + rule_t;
+            let bar_d = format!(
+                "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} Z",
+                bar_x0, bar_top, rad_end_x, bar_top, rad_end_x, bar_bot, bar_x0, bar_bot
+            );
+            out.paths.push(VectorPath {
+                d: bar_d,
+                stroke_width: 0.0,
+                fill: true,
+                color: None,
+            });
+
+            out.width = rad_end_x + fs * 0.04;
+            out.ascent = out.ascent.max((-surd.top_y + fs * 0.04).max(rad.ascent + gap + rule_t));
+            out.descent = surd.bottom_y.max(rad.descent);
+            out.class = Some(AtomClass::Ord);
+            out.merge(rad, rad_x, 0.0);
+            return out;
+        }
+    }
+
     let rule_t = (fs * 0.052).max(0.8);
     let gap = fs * 0.11;
     let bar_y = -rad.ascent - gap - rule_t * 0.5;
@@ -973,9 +1165,180 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
     let mut base = layout_node(base_node, ctx);
     let sw = (fs * 0.052).max(0.8);
     let w = base.width.max(fs * 0.35);
+    let tight_a = base.effective_tight_ascent();
+    let tight_d = base.effective_tight_descent();
     let skew = base.italic_corr * 0.55;
+    let attach_x = base.top_accent_x.unwrap_or(w * 0.5 + skew);
     let cx = w * 0.5 + skew;
 
+    // 1. Authentic OpenType MATH accents & horizontal stretch glyphs from bundled Latin Modern Math
+    if let Some(mf) = ctx.fonts.and_then(|f| f.math.as_ref()) {
+        // Standard & wide top accents rendered via real Latin Modern Math combining/wide glyphs
+        let math_accent_spec: Option<(char, bool)> = match kind {
+            AccentKind::Hat => Some(('\u{0302}', false)),
+            AccentKind::WideHat => Some(('\u{0302}', true)),
+            AccentKind::Tilde => Some(('\u{0303}', false)),
+            AccentKind::WideTilde => Some(('\u{0303}', true)),
+            AccentKind::Bar => Some(('\u{0304}', false)),
+            AccentKind::Vec => Some(('\u{20D7}', false)),
+            AccentKind::Dot => Some(('\u{0307}', false)),
+            AccentKind::Ddot => Some(('\u{0308}', false)),
+            AccentKind::Dddot => Some(('\u{20DB}', false)),
+            AccentKind::Check => Some(('\u{030C}', false)),
+            AccentKind::Breve => Some(('\u{0306}', false)),
+            AccentKind::Acute => Some(('\u{0301}', false)),
+            AccentKind::Grave => Some(('\u{0300}', false)),
+            AccentKind::MathRing => Some(('\u{030A}', false)),
+            _ => None,
+        };
+
+        if let Some((acc_ch, wide)) = math_accent_spec {
+            let target_attach = if wide { w * 0.5 + skew * 0.4 } else { attach_x };
+            if let Some(r) = mf.render_top_accent(acc_ch, wide, w, tight_a, target_attach, fs) {
+                let acc_left = r.right_x - r.width;
+                let shift_x = if acc_left < 0.0 { -acc_left } else { 0.0 };
+                if shift_x > 1e-3 {
+                    base.translate(shift_x, 0.0);
+                    base.width += shift_x;
+                }
+                for d in r.paths {
+                    let shifted = if shift_x > 1e-3 {
+                        translate_svg_path(&d, shift_x, 0.0)
+                    } else {
+                        d
+                    };
+                    base.paths.push(VectorPath {
+                        d: shifted,
+                        stroke_width: 0.0,
+                        fill: true,
+                        color: None,
+                    });
+                }
+                base.width = base.width.max(r.right_x + shift_x);
+                base.tight_ascent = base.tight_ascent.max(-r.top_y);
+                base.ascent = base.ascent.max(-r.top_y + fs * 0.03);
+                return base;
+            }
+        }
+
+        // Horizontally stretchable MATH accents: \overrightarrow, \overbrace, \underbrace
+        match kind {
+            AccentKind::OverRightArrow => {
+                let anchor_y = -tight_a - fs * 0.09;
+                if let Some(r) =
+                    mf.render_horiz_stretch('\u{20D7}', w.max(fs * 0.55), w * 0.5, true, anchor_y, fs)
+                {
+                    let acc_left = r.right_x - r.width;
+                    let shift_x = if acc_left < 0.0 { -acc_left } else { 0.0 };
+                    if shift_x > 1e-3 {
+                        base.translate(shift_x, 0.0);
+                        base.width += shift_x;
+                    }
+                    for d in r.paths {
+                        let shifted = if shift_x > 1e-3 {
+                            translate_svg_path(&d, shift_x, 0.0)
+                        } else {
+                            d
+                        };
+                        base.paths.push(VectorPath {
+                            d: shifted,
+                            stroke_width: 0.0,
+                            fill: true,
+                            color: None,
+                        });
+                    }
+                    base.width = base.width.max(r.right_x + shift_x);
+                    base.tight_ascent = base.tight_ascent.max(-r.top_y);
+                    base.ascent = base.ascent.max(-r.top_y + fs * 0.03);
+                    return base;
+                }
+            }
+            AccentKind::Overbrace => {
+                let anchor_y = -tight_a - fs * 0.10;
+                if let Some(r) =
+                    mf.render_horiz_stretch('\u{23DE}', w.max(fs * 0.55), w * 0.5, true, anchor_y, fs)
+                {
+                    for d in r.paths {
+                        base.paths.push(VectorPath {
+                            d,
+                            stroke_width: 0.0,
+                            fill: true,
+                            color: None,
+                        });
+                    }
+                    base.tight_ascent = base.tight_ascent.max(-r.top_y);
+                    base.ascent = base.ascent.max(-r.top_y + fs * 0.04);
+                    return base;
+                }
+            }
+            AccentKind::Underbrace => {
+                let anchor_y = tight_d + fs * 0.10;
+                if let Some(r) = mf.render_horiz_stretch(
+                    '\u{23DF}',
+                    w.max(fs * 0.55),
+                    w * 0.5,
+                    false,
+                    anchor_y,
+                    fs,
+                ) {
+                    for d in r.paths {
+                        base.paths.push(VectorPath {
+                            d,
+                            stroke_width: 0.0,
+                            fill: true,
+                            color: None,
+                        });
+                    }
+                    base.tight_descent = base.tight_descent.max(r.bottom_y);
+                    base.descent = base.descent.max(r.bottom_y + fs * 0.04);
+                    return base;
+                }
+            }
+            AccentKind::Overline => {
+                let gap = mf.math_overbar_gap_em() * fs;
+                let rule_t = (mf.math_overbar_rule_em() * fs).max(0.75);
+                let bot = -tight_a - gap;
+                let top = bot - rule_t;
+                let x0 = 0.0f32;
+                let x1 = w;
+                let d = format!(
+                    "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} Z",
+                    x0, top, x1, top, x1, bot, x0, bot
+                );
+                base.paths.push(VectorPath {
+                    d,
+                    stroke_width: 0.0,
+                    fill: true,
+                    color: None,
+                });
+                base.tight_ascent = base.tight_ascent.max(-top);
+                base.ascent = base.ascent.max(-top + rule_t);
+                return base;
+            }
+            AccentKind::Underline => {
+                let gap = mf.math_underbar_gap_em() * fs;
+                let rule_t = (mf.math_underbar_rule_em() * fs).max(0.75);
+                let top = tight_d + gap;
+                let bot = top + rule_t;
+                let d = format!(
+                    "M 0 {:.2} L {:.2} {:.2} L {:.2} {:.2} L 0 {:.2} Z",
+                    top, w, top, w, bot, bot
+                );
+                base.paths.push(VectorPath {
+                    d,
+                    stroke_width: 0.0,
+                    fill: true,
+                    color: None,
+                });
+                base.tight_descent = base.tight_descent.max(bot);
+                base.descent = base.descent.max(bot + rule_t);
+                return base;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Fallback vector strokes when fonts are not loaded (still using exact tight_a / tight_d!)
     match kind {
         AccentKind::Vec | AccentKind::OverRightArrow => {
             let span = if kind == AccentKind::OverRightArrow {
@@ -985,12 +1348,12 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
             };
             let x0 = cx - span * 0.5;
             let x1 = cx + span * 0.5;
-            let y = -base.ascent - fs * 0.13;
-            let ah = fs * 0.12;
+            let y = -tight_a - fs * 0.13;
+            let ah = fs * 0.11;
             let d = format!(
                 "M {:.2} {:.2} L {:.2} {:.2} M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
                 x0, y, x1, y,
-                x1 - ah * 1.1, y - ah * 0.75, x1, y, x1 - ah * 1.1, y + ah * 0.75
+                x1 - ah * 1.1, y - ah * 0.72, x1, y, x1 - ah * 1.1, y + ah * 0.72
             );
             base.paths.push(VectorPath {
                 d,
@@ -998,7 +1361,8 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
-            base.ascent += fs * 0.25;
+            base.tight_ascent = tight_a + fs * 0.24;
+            base.ascent = base.ascent.max(base.tight_ascent);
         }
         AccentKind::Hat | AccentKind::WideHat => {
             let span = if kind == AccentKind::WideHat {
@@ -1006,8 +1370,8 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
             } else {
                 (w * 0.62).clamp(fs * 0.30, fs * 0.52)
             };
-            let y_base = -base.ascent - fs * 0.06;
-            let y_peak = y_base - fs * 0.14;
+            let y_base = -tight_a - fs * 0.07;
+            let y_peak = y_base - fs * 0.13;
             let d = format!(
                 "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
                 cx - span * 0.5, y_base, cx, y_peak, cx + span * 0.5, y_base
@@ -1018,7 +1382,8 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
-            base.ascent += fs * 0.24;
+            base.tight_ascent = -y_peak + sw;
+            base.ascent = base.ascent.max(base.tight_ascent);
         }
         AccentKind::Bar | AccentKind::Overline => {
             let span = if kind == AccentKind::Overline {
@@ -1026,7 +1391,7 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
             } else {
                 (w * 0.70).clamp(fs * 0.30, fs * 0.60)
             };
-            let y = -base.ascent - fs * 0.11;
+            let y = -tight_a - fs * 0.11;
             let d = format!("M {:.2} {:.2} L {:.2} {:.2}", cx - span * 0.5, y, cx + span * 0.5, y);
             base.paths.push(VectorPath {
                 d,
@@ -1034,10 +1399,11 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
-            base.ascent += fs * 0.20;
+            base.tight_ascent = -y + sw;
+            base.ascent = base.ascent.max(base.tight_ascent);
         }
         AccentKind::Underline => {
-            let y = base.descent + fs * 0.10;
+            let y = tight_d + fs * 0.10;
             let d = format!("M 0 {:.2} L {:.2} {:.2}", y, w, y);
             base.paths.push(VectorPath {
                 d,
@@ -1045,15 +1411,16 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
-            base.descent += fs * 0.18;
+            base.tight_descent = y + sw;
+            base.descent = base.descent.max(base.tight_descent);
         }
-        AccentKind::Dot | AccentKind::Ddot => {
-            let y = -base.ascent - fs * 0.12;
+        AccentKind::Dot | AccentKind::Ddot | AccentKind::Dddot => {
+            let y = -tight_a - fs * 0.12;
             let r = (fs * 0.048).max(0.8);
-            let offsets: &[f32] = if kind == AccentKind::Ddot {
-                &[-fs * 0.11, fs * 0.11]
-            } else {
-                &[0.0]
+            let offsets: &[f32] = match kind {
+                AccentKind::Ddot => &[-fs * 0.11, fs * 0.11],
+                AccentKind::Dddot => &[-fs * 0.18, 0.0, fs * 0.18],
+                _ => &[0.0],
             };
             for dx in offsets {
                 let px = cx + *dx;
@@ -1068,7 +1435,8 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                     color: None,
                 });
             }
-            base.ascent += fs * 0.22;
+            base.tight_ascent = -y + r * 2.0;
+            base.ascent = base.ascent.max(base.tight_ascent);
         }
         AccentKind::Tilde | AccentKind::WideTilde => {
             let span = if kind == AccentKind::WideTilde {
@@ -1078,8 +1446,8 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
             };
             let x0 = cx - span * 0.5;
             let x1 = cx + span * 0.5;
-            let y = -base.ascent - fs * 0.13;
-            let amp = fs * 0.09;
+            let y = -tight_a - fs * 0.13;
+            let amp = fs * 0.085;
             let d = format!(
                 "M {:.2} {:.2} C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
                 x0, y + amp * 0.4,
@@ -1093,10 +1461,11 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
-            base.ascent += fs * 0.24;
+            base.tight_ascent = -y + amp + sw;
+            base.ascent = base.ascent.max(base.tight_ascent);
         }
         AccentKind::Overbrace => {
-            let y = -base.ascent - fs * 0.12;
+            let y = -tight_a - fs * 0.12;
             let h = fs * 0.13;
             let mx = w * 0.5;
             let d = format!(
@@ -1112,10 +1481,11 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
-            base.ascent += fs * 0.30;
+            base.tight_ascent = -(y - h) + sw;
+            base.ascent = base.ascent.max(base.tight_ascent);
         }
         AccentKind::Underbrace => {
-            let y = base.descent + fs * 0.12;
+            let y = tight_d + fs * 0.12;
             let h = fs * 0.13;
             let mx = w * 0.5;
             let d = format!(
@@ -1131,30 +1501,69 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
-            base.descent += fs * 0.30;
+            base.tight_descent = y + h + sw;
+            base.descent = base.descent.max(base.tight_descent);
         }
-        AccentKind::Check => {
+        AccentKind::Check | AccentKind::Breve => {
             let span = (w * 0.62).clamp(fs * 0.30, fs * 0.52);
-            let y_top = -base.ascent - fs * 0.20;
-            let y_bot = y_top + fs * 0.14;
-            let d = format!(
-                "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
-                cx - span * 0.5, y_top, cx, y_bot, cx + span * 0.5, y_top
-            );
+            let y_top = -tight_a - fs * 0.20;
+            let y_bot = y_top + fs * 0.13;
+            let d = if kind == AccentKind::Breve {
+                format!(
+                    "M {:.2} {:.2} Q {:.2} {:.2} {:.2} {:.2}",
+                    cx - span * 0.5, y_top, cx, y_bot + fs * 0.06, cx + span * 0.5, y_top
+                )
+            } else {
+                format!(
+                    "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+                    cx - span * 0.5, y_top, cx, y_bot, cx + span * 0.5, y_top
+                )
+            };
             base.paths.push(VectorPath {
                 d,
                 stroke_width: sw,
                 fill: false,
                 color: None,
             });
-            base.ascent += fs * 0.24;
+            base.tight_ascent = -y_top + sw;
+            base.ascent = base.ascent.max(base.tight_ascent);
+        }
+        AccentKind::Acute | AccentKind::Grave => {
+            let dx = fs * 0.10 * if kind == AccentKind::Acute { 1.0 } else { -1.0 };
+            let y_bot = -tight_a - fs * 0.08;
+            let y_top = y_bot - fs * 0.13;
+            let d = format!("M {:.2} {:.2} L {:.2} {:.2}", cx - dx, y_bot, cx + dx, y_top);
+            base.paths.push(VectorPath {
+                d,
+                stroke_width: sw,
+                fill: false,
+                color: None,
+            });
+            base.tight_ascent = -y_top + sw;
+            base.ascent = base.ascent.max(base.tight_ascent);
+        }
+        AccentKind::MathRing => {
+            let y = -tight_a - fs * 0.13;
+            let r = (fs * 0.075).max(1.2);
+            let d = format!(
+                "M {:.2} {:.2} A {:.2} {:.2} 0 1 0 {:.2} {:.2} A {:.2} {:.2} 0 1 0 {:.2} {:.2} Z",
+                cx - r, y, r, r, cx + r, y, r, r, cx - r, y
+            );
+            base.paths.push(VectorPath {
+                d,
+                stroke_width: sw * 0.8,
+                fill: false,
+                color: None,
+            });
+            base.tight_ascent = -y + r + sw;
+            base.ascent = base.ascent.max(base.tight_ascent);
         }
         AccentKind::Slashed => {
             // Feynman slash notation (\slashed{p}, \slashed{\partial}, \slashed{D})
             let x0 = -w * 0.05;
             let x1 = w * 1.02 + base.italic_corr * 0.5;
-            let y0 = base.descent * 0.55 + fs * 0.08;
-            let y1 = -base.ascent - fs * 0.06;
+            let y0 = tight_d * 0.65 + fs * 0.09;
+            let y1 = -tight_a - fs * 0.08;
             let d = format!("M {:.2} {:.2} L {:.2} {:.2}", x0, y0, x1, y1);
             base.paths.push(VectorPath {
                 d,
@@ -1162,6 +1571,7 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 fill: false,
                 color: None,
             });
+            base.tight_ascent = base.tight_ascent.max(-y1);
             base.ascent = base.ascent.max(-y1);
             base.descent = base.descent.max(y0);
         }
@@ -1187,6 +1597,9 @@ fn layout_accent(kind: AccentKind, base_node: &MathNode, ctx: LayoutCtx) -> Math
                 width: base.width + pad * 2.0,
                 ascent: base.ascent + pad,
                 descent: base.descent + pad,
+                tight_ascent: base.ascent + pad,
+                tight_descent: base.descent + pad,
+                top_accent_x: None,
                 italic_corr: 0.0,
                 class: Some(AtomClass::Ord),
                 glyphs: Vec::new(),
@@ -1314,6 +1727,7 @@ fn layout_ext_arrow(
         class: Some(AtomClass::Rel),
         glyphs: Vec::new(),
         paths,
+        ..MathBox::default()
     };
 
     if above.width > 0.0 {
@@ -1368,6 +1782,7 @@ fn layout_stack(
         class: cls,
         glyphs: Vec::new(),
         paths: Vec::new(),
+        ..MathBox::default()
     };
     out.merge(base, (max_w - base_w) * 0.5, 0.0);
 
@@ -1419,12 +1834,15 @@ fn layout_delimited(
         class: Some(AtomClass::Ord),
         glyphs: Vec::new(),
         paths: Vec::new(),
+        ..MathBox::default()
     };
 
     let mut x = 0.0f32;
     if left != DelimKind::None {
-        let db = build_delim_box(left, top_y, bot_y, fs);
+        let db = build_delim_box(left, top_y, bot_y, fs, ctx.fonts);
         let dw = db.width;
+        out.ascent = out.ascent.max(db.ascent);
+        out.descent = out.descent.max(db.descent);
         out.merge(db, x, 0.0);
         x += dw + fs * 0.04;
     }
@@ -1436,8 +1854,10 @@ fn layout_delimited(
         if let Some(mid) = mid_opt {
             x += fs * 0.08;
             if mid != DelimKind::None {
-                let db = build_delim_box(mid, top_y, bot_y, fs);
+                let db = build_delim_box(mid, top_y, bot_y, fs, ctx.fonts);
                 let dw = db.width;
+                out.ascent = out.ascent.max(db.ascent);
+                out.descent = out.descent.max(db.descent);
                 out.merge(db, x, 0.0);
                 x += dw;
             }
@@ -1447,8 +1867,10 @@ fn layout_delimited(
 
     if right != DelimKind::None {
         x += fs * 0.04;
-        let db = build_delim_box(right, top_y, bot_y, fs);
+        let db = build_delim_box(right, top_y, bot_y, fs, ctx.fonts);
         let dw = db.width;
+        out.ascent = out.ascent.max(db.ascent);
+        out.descent = out.descent.max(db.descent);
         out.merge(db, x, 0.0);
         x += dw;
     }
@@ -1457,7 +1879,57 @@ fn layout_delimited(
     out
 }
 
-fn build_delim_box(kind: DelimKind, top: f32, bot: f32, fs: f32) -> MathBox {
+fn build_delim_box(
+    kind: DelimKind,
+    top: f32,
+    bot: f32,
+    fs: f32,
+    fonts: Option<&FontSet>,
+) -> MathBox {
+    if kind != DelimKind::None {
+        if let Some(mf) = fonts.and_then(|f| f.math.as_ref()) {
+            let ch = match kind {
+                DelimKind::None => ' ',
+                DelimKind::LParen => '(',
+                DelimKind::RParen => ')',
+                DelimKind::LBracket => '[',
+                DelimKind::RBracket => ']',
+                DelimKind::LBrace => '{',
+                DelimKind::RBrace => '}',
+                DelimKind::LAngle => '⟨',
+                DelimKind::RAngle => '⟩',
+                DelimKind::Pipe => '|',
+                DelimKind::DoublePipe => '‖',
+                DelimKind::LFloor => '⌊',
+                DelimKind::RFloor => '⌋',
+                DelimKind::LCeil => '⌈',
+                DelimKind::RCeil => '⌉',
+            };
+            if let Some(r) = mf.render_vert_stretch(ch, top, bot, fs) {
+                let paths = r
+                    .paths
+                    .into_iter()
+                    .map(|d| VectorPath {
+                        d,
+                        stroke_width: 0.0,
+                        fill: true,
+                        color: None,
+                    })
+                    .collect();
+                return MathBox {
+                    width: r.width,
+                    ascent: r.ascent.max(-top),
+                    descent: r.descent.max(bot),
+                    italic_corr: r.italic_corr,
+                    class: None,
+                    glyphs: Vec::new(),
+                    paths,
+                    ..MathBox::default()
+                };
+            }
+        }
+    }
+
     let h = (bot - top).max(fs * 0.6);
     let sw = (fs * 0.056).max(0.85);
     let w = match kind {
@@ -1578,6 +2050,7 @@ fn build_delim_box(kind: DelimKind, top: f32, bot: f32, fs: f32) -> MathBox {
         class: None,
         glyphs: Vec::new(),
         paths,
+        ..MathBox::default()
     }
 }
 
@@ -1653,6 +2126,7 @@ fn layout_matrix(kind: MatrixKind, rows: &[Vec<MathNode>], ctx: LayoutCtx) -> Ma
         class: Some(AtomClass::Ord),
         glyphs: Vec::new(),
         paths: Vec::new(),
+        ..MathBox::default()
     };
 
     let mut cur_y = top_y;
@@ -1712,11 +2186,14 @@ fn layout_matrix(kind: MatrixKind, rows: &[Vec<MathNode>], ctx: LayoutCtx) -> Ma
         class: Some(AtomClass::Ord),
         glyphs: Vec::new(),
         paths: Vec::new(),
+        ..MathBox::default()
     };
     let mut x = 0.0f32;
     if left_d != DelimKind::None {
-        let lb = build_delim_box(left_d, d_top, d_bot, fs);
+        let lb = build_delim_box(left_d, d_top, d_bot, fs, ctx.fonts);
         let lw = lb.width;
+        wrapped.ascent = wrapped.ascent.max(lb.ascent);
+        wrapped.descent = wrapped.descent.max(lb.descent);
         wrapped.merge(lb, x, 0.0);
         x += lw + fs * 0.10;
     }
@@ -1725,8 +2202,10 @@ fn layout_matrix(kind: MatrixKind, rows: &[Vec<MathNode>], ctx: LayoutCtx) -> Ma
     x += cw;
     if right_d != DelimKind::None {
         x += fs * 0.10;
-        let rb = build_delim_box(right_d, d_top, d_bot, fs);
+        let rb = build_delim_box(right_d, d_top, d_bot, fs, ctx.fonts);
         let rw = rb.width;
+        wrapped.ascent = wrapped.ascent.max(rb.ascent);
+        wrapped.descent = wrapped.descent.max(rb.descent);
         wrapped.merge(rb, x, 0.0);
         x += rw;
     }
@@ -1811,4 +2290,19 @@ pub fn translate_svg_path(d: &str, dx: f32, dy: f32) -> String {
         }
     }
     out
+}
+
+/// Fallback `(tight_ascent_em, tight_descent_em)` when no font metrics are loaded.
+fn estimate_char_tight_height_em(ch: char) -> (f32, f32) {
+    match ch {
+        'a' | 'c' | 'e' | 'm' | 'n' | 'o' | 'r' | 's' | 'u' | 'v' | 'w' | 'x' | 'z' | 'ı'
+        | 'α' | 'ε' | 'ϵ' | 'ι' | 'κ' | 'ν' | 'ο' | 'π' | 'σ' | 'τ' | 'υ' | 'ω' | 'ϖ' => {
+            (0.44, 0.01)
+        }
+        'g' | 'p' | 'q' | 'y' | 'ȷ' | 'γ' | 'η' | 'μ' | 'ρ' | 'χ' | 'ς' | 'ϱ' => (0.44, 0.20),
+        'b' | 'd' | 'h' | 'i' | 'k' | 'l' | 't' | 'δ' | 'θ' | 'λ' | 'ϑ' => (0.70, 0.01),
+        'f' | 'j' | 'β' | 'ζ' | 'ξ' | 'φ' | 'ϕ' | 'ψ' => (0.70, 0.20),
+        _ if ch.is_ascii_uppercase() || ch.is_ascii_digit() => (0.70, 0.01),
+        _ => (0.68, 0.14),
+    }
 }

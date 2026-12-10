@@ -1,0 +1,121 @@
+name: Multi-OS Build & Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop-and-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            slug: macos
+            cli_ext: ""
+          - platform: windows-latest
+            slug: windows-x64
+            cli_ext: ".exe"
+          - platform: ubuntu-22.04
+            slug: linux-x64
+            cli_ext: ""
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri v2 dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            fonts-noto-cjk
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Rust (with wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Run Rust tests
+        run: cargo test
+
+      - name: Build headless CLI
+        run: pnpm run build:cli
+
+      - name: Build Tauri Desktop App & Web Bundle
+        run: pnpm run build:desktop
+
+      - name: Collect release artifacts (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp "target/release/phidraw-cli" "release-assets/phidraw-cli-${{ matrix.slug }}"
+          if [ "${{ matrix.platform }}" = "macos-latest" ]; then
+            find apps/desktop/src-tauri/target/release/bundle/dmg -name "*.dmg" -exec cp {} release-assets/ \; || true
+            if [ -d "apps/desktop/src-tauri/target/release/bundle/macos/PhiDraw.app" ]; then
+              (cd apps/desktop/src-tauri/target/release/bundle/macos && zip -ry "../../../../../../release-assets/PhiDraw-macos.app.zip" PhiDraw.app)
+            fi
+          fi
+          if [ "${{ matrix.platform }}" = "ubuntu-22.04" ]; then
+            find apps/desktop/src-tauri/target/release/bundle/appimage -name "*.AppImage" -exec cp {} release-assets/ \; || true
+            find apps/desktop/src-tauri/target/release/bundle/deb -name "*.deb" -exec cp {} release-assets/ \; || true
+            (cd apps/web/dist && zip -r ../../../release-assets/phidraw-web-dist.zip .)
+          fi
+          ls -lh release-assets
+
+      - name: Collect release artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "target/release/phidraw-cli.exe" "release-assets/phidraw-cli-windows-x64.exe"
+          Get-ChildItem -Path "apps/desktop/src-tauri/target/release/bundle" -Recurse -Include *.msi,*.exe | Copy-Item -Destination release-assets/
+          Get-ChildItem release-assets
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: phidraw-${{ matrix.slug }}
+          path: release-assets/*
+
+  publish-release:
+    needs: build-desktop-and-cli
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: all-assets/*
+          generate_release_notes: true

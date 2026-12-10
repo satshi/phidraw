@@ -1,5 +1,5 @@
 // Unified Platform Bridge for Web Browser (PWA / Static Web) and Tauri v2 Native Desktop (macOS / Windows / Linux)
-import { DisplayUnit, ExportPrefs } from "../types";
+import { CustomPart, DisplayUnit, ExportPrefs } from "../types";
 
 export const PX_PER_PT = 96 / 72; // 1.3333...
 export const PX_PER_MM = 96 / 25.4; // 3.7795275...
@@ -16,6 +16,31 @@ declare global {
 
 export function isTauriDesktop(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const plat = (navigator.platform || navigator.userAgent || "").toLowerCase();
+  return plat.includes("mac");
+}
+
+export function getPlatformLabel(): string {
+  if (!isTauriDesktop()) return "Web Client";
+  const plat = (typeof navigator !== "undefined" ? navigator.platform || navigator.userAgent : "").toLowerCase();
+  if (plat.includes("mac")) return "macOS Native";
+  if (plat.includes("win")) return "Windows Native";
+  if (plat.includes("linux") || plat.includes("x11")) return "Linux Native";
+  return "Desktop Native";
+}
+
+export const MOD_KEY = isMacPlatform() ? "⌘" : "Ctrl+";
+export const ALT_KEY = isMacPlatform() ? "⌥" : "Alt+";
+export const SHIFT_KEY = isMacPlatform() ? "⇧" : "Shift+";
+
+export interface CjkFontStatus {
+  hasCjk: boolean;
+  cjkName: string | null;
+  isCustom: boolean;
 }
 
 let activeWebFileHandle: FileSystemFileHandle | null = null;
@@ -362,6 +387,7 @@ const AUTOSAVE_KEY = "phidraw.autosave.v1";
 const DEFAULT_PREAMBLE_KEY = "phidraw.defaultPreamble.v1";
 const UNIT_KEY = "phidraw.unit.v1";
 const EXPORT_PREFS_KEY = "phidraw.exportPrefs.v1";
+const MY_PARTS_KEY = "phidraw.myParts.v1";
 
 export function saveAutosaveSvg(svg: string): void {
   try {
@@ -438,4 +464,255 @@ export function loadExportPrefs(): ExportPrefs {
     // ignore
   }
   return { autoCrop: true, cropMarginPt: 6 };
+}
+
+function parseCustomPartsJson(raw: string | null): CustomPart[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is CustomPart =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as CustomPart).id === "string" &&
+        typeof (item as CustomPart).name === "string" &&
+        Array.isArray((item as CustomPart).nodes)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function loadMyParts(): Promise<CustomPart[]> {
+  let localParts: CustomPart[] = [];
+  try {
+    localParts = parseCustomPartsJson(localStorage.getItem(MY_PARTS_KEY));
+  } catch {
+    localParts = [];
+  }
+
+  if (isTauriDesktop() && window.__TAURI_INTERNALS__) {
+    try {
+      const raw = await window.__TAURI_INTERNALS__.invoke<string>("load_my_parts");
+      const nativeParts = parseCustomPartsJson(raw);
+      if (nativeParts.length > 0) {
+        try {
+          localStorage.setItem(MY_PARTS_KEY, JSON.stringify(nativeParts));
+        } catch {
+          // ignore
+        }
+        return nativeParts;
+      }
+      if (localParts.length > 0) {
+        await saveMyParts(localParts);
+        return localParts;
+      }
+      return [];
+    } catch {
+      // Fallback to localStorage below
+    }
+  }
+
+  return localParts;
+}
+
+export async function saveMyParts(parts: CustomPart[]): Promise<void> {
+  const json = JSON.stringify(parts);
+  try {
+    localStorage.setItem(MY_PARTS_KEY, json);
+  } catch {
+    // ignore storage quota errors
+  }
+
+  if (isTauriDesktop() && window.__TAURI_INTERNALS__) {
+    try {
+      await window.__TAURI_INTERNALS__.invoke("save_my_parts", { json });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function exportMyPartsJsonFile(parts: CustomPart[]): Promise<boolean> {
+  const json = JSON.stringify(parts, null, 2);
+  const fileName = "phidraw-my-parts.json";
+  if (typeof window.showSaveFilePicker === "function") {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: fileName,
+        types: [
+          {
+            description: "PhiDraw My Parts JSON",
+            accept: { "application/json": [".json"] },
+          },
+        ],
+      });
+      const writable = await handle.createWritable();
+      await writable.write(json);
+      await writable.close();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  triggerBlobDownload(new Blob([json], { type: "application/json;charset=utf-8" }), fileName);
+  return true;
+}
+
+export async function importMyPartsJsonFile(): Promise<CustomPart[] | null> {
+  if (typeof window.showOpenFilePicker === "function") {
+    try {
+      const [handle] = await window.showOpenFilePicker({
+        types: [
+          {
+            description: "PhiDraw My Parts JSON",
+            accept: { "application/json": [".json"] },
+          },
+        ],
+        multiple: false,
+      });
+      if (!handle) return null;
+      const file = await handle.getFile();
+      return parseCustomPartsJson(await file.text());
+    } catch {
+      return null;
+    }
+  }
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      resolve(parseCustomPartsJson(await file.text()));
+    };
+    input.click();
+  });
+}
+
+// Native Desktop CJK Font Management (macOS / Windows / Linux)
+export async function getNativeFontStatus(): Promise<CjkFontStatus | null> {
+  if (!isTauriDesktop() || !window.__TAURI_INTERNALS__) return null;
+  try {
+    return await window.__TAURI_INTERNALS__.invoke<CjkFontStatus>("get_native_font_status");
+  } catch {
+    return null;
+  }
+}
+
+export async function pickNativeCjkFont(): Promise<CjkFontStatus | null> {
+  if (!isTauriDesktop() || !window.__TAURI_INTERNALS__) return null;
+  return await window.__TAURI_INTERNALS__.invoke<CjkFontStatus | null>("pick_native_cjk_font");
+}
+
+export async function resetNativeCjkFont(): Promise<CjkFontStatus | null> {
+  if (!isTauriDesktop() || !window.__TAURI_INTERNALS__) return null;
+  try {
+    return await window.__TAURI_INTERNALS__.invoke<CjkFontStatus>("reset_native_cjk_font");
+  } catch {
+    return null;
+  }
+}
+
+// Web IndexedDB CJK Font Persistence (handles multi-MB .ttf / .otf / .ttc offline)
+const FONT_IDB_NAME = "phidraw_assets_v1";
+const FONT_IDB_STORE = "fonts";
+const FONT_IDB_KEY = "cjk_primary";
+
+function openFontDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(FONT_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(FONT_IDB_STORE)) {
+          db.createObjectStore(FONT_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveWebCjkFont(name: string, bytes: Uint8Array): Promise<void> {
+  const db = await openFontDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(FONT_IDB_STORE, "readwrite");
+      tx.objectStore(FONT_IDB_STORE).put({ name, bytes }, FONT_IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function loadWebCjkFont(): Promise<{ name: string; bytes: Uint8Array } | null> {
+  const db = await openFontDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(FONT_IDB_STORE, "readonly");
+      const req = tx.objectStore(FONT_IDB_STORE).get(FONT_IDB_KEY);
+      req.onsuccess = () => {
+        const val = req.result as { name?: string; bytes?: Uint8Array | ArrayBuffer } | undefined;
+        if (val && typeof val.name === "string" && val.bytes) {
+          const u8 =
+            val.bytes instanceof Uint8Array ? val.bytes : new Uint8Array(val.bytes);
+          if (u8.byteLength > 0) {
+            resolve({ name: val.name, bytes: u8 });
+            return;
+          }
+        }
+        resolve(null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function clearWebCjkFont(): Promise<void> {
+  const db = await openFontDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(FONT_IDB_STORE, "readwrite");
+      tx.objectStore(FONT_IDB_STORE).delete(FONT_IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function pickWebFontFile(): Promise<{ name: string; bytes: Uint8Array } | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".otf,.ttf,.ttc,font/otf,font/ttf";
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      const buf = await file.arrayBuffer();
+      resolve({ name: file.name, bytes: new Uint8Array(buf) });
+    };
+    input.click();
+  });
 }

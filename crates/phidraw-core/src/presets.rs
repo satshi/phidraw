@@ -1,6 +1,6 @@
 use crate::model::{
     ArcMode, ArrowKind, BezierNodeMode, BezierPoint, DashKind, Document, FillKind, Node, NodeKind,
-    ShapeStyle,
+    ShapeStyle, StrokeDecoKind,
 };
 
 fn add(doc: &mut Document, name: &str, style: ShapeStyle, kind: NodeKind) -> u64 {
@@ -128,10 +128,10 @@ pub fn insert_component(doc: &mut Document, preset: &str, cx: f32, cy: f32) -> V
                 ..ShapeStyle::default()
             };
             ids.push(add(doc, "Incoming Photon", photon.clone(), NodeKind::Wave {
-                x1: cx - 150.0, y1: cy, x2: cx - 55.0, y2: cy, wavelengths: 3.0, amplitude: 9.0,
+                x1: cx - 150.0, y1: cy, x2: cx - 55.0, y2: cy, wavelengths: 3.0, amplitude: 9.0, curve: 0.0,
             }));
             ids.push(add(doc, "Outgoing Photon", photon, NodeKind::Wave {
-                x1: cx + 55.0, y1: cy, x2: cx + 150.0, y2: cy, wavelengths: 3.0, amplitude: 9.0,
+                x1: cx + 55.0, y1: cy, x2: cx + 150.0, y2: cy, wavelengths: 3.0, amplitude: 9.0, curve: 0.0,
             }));
             let loop_arc = ShapeStyle {
                 stroke_color: "#0f172a".to_string(),
@@ -277,6 +277,46 @@ pub fn insert_component(doc: &mut Document, preset: &str, cx: f32, cy: f32) -> V
             ids.push(add_label(doc, cx - 35.0, cy + 72.0, 17.0, "#0f172a", "$T^2 \\simeq S^1 \\times S^1$"));
         }
 
+        "gluon_loop" => {
+            let gluon = ShapeStyle {
+                stroke_color: "#dc2626".to_string(),
+                stroke_width: 1.9,
+                ..ShapeStyle::default()
+            };
+            ids.push(add(doc, "Incoming Gluon", gluon.clone(), NodeKind::Spring {
+                x1: cx - 155.0, y1: cy, x2: cx - 58.0, y2: cy,
+                coils: 4, amplitude: 11.0, lead: 4.0, helical: true, curve: 0.0,
+            }));
+            ids.push(add(doc, "Outgoing Gluon", gluon, NodeKind::Spring {
+                x1: cx + 58.0, y1: cy, x2: cx + 155.0, y2: cy,
+                coils: 4, amplitude: 11.0, lead: 4.0, helical: true, curve: 0.0,
+            }));
+            let gluon_arc = ShapeStyle {
+                stroke_color: "#dc2626".to_string(),
+                stroke_width: 1.9,
+                deco_kind: StrokeDecoKind::Gluon,
+                deco_count: 7.0,
+                deco_amplitude: 10.0,
+                ..ShapeStyle::default()
+            };
+            ids.push(add(doc, "Gluon Loop Upper", gluon_arc.clone(), NodeKind::Arc {
+                cx, cy, r: 58.0, start_deg: -180.0, end_deg: 0.0, mode: ArcMode::Open,
+            }));
+            ids.push(add(doc, "Gluon Loop Lower", gluon_arc, NodeKind::Arc {
+                cx, cy, r: 58.0, start_deg: 0.0, end_deg: 180.0, mode: ArcMode::Open,
+            }));
+            let v_style = ShapeStyle {
+                fill_kind: FillKind::Solid,
+                fill_color: "#0f172a".to_string(),
+                stroke_enabled: false,
+                ..ShapeStyle::default()
+            };
+            ids.push(add(doc, "Vertex L", v_style.clone(), NodeKind::Ellipse { cx: cx - 58.0, cy, rx: 4.0, ry: 4.0 }));
+            ids.push(add(doc, "Vertex R", v_style, NodeKind::Ellipse { cx: cx + 58.0, cy, rx: 4.0, ry: 4.0 }));
+            ids.push(add_label(doc, cx - 18.0, cy - 92.0, 15.0, "#b91c1c", "$k + q$"));
+            ids.push(add_label(doc, cx - 8.0, cy + 72.0, 15.0, "#b91c1c", "$k$"));
+        }
+
         _ => {}
     }
 
@@ -287,6 +327,7 @@ pub fn insert_component(doc: &mut Document, preset: &str, cx: f32, cy: f32) -> V
             "axes_3d" => "3D座標軸",
             "light_cone" => "ミンコフスキー光円錐",
             "feynman_loop" => "1ループ自己エネルギー",
+            "gluon_loop" => "QCD グルーオンループ",
             "potential_well" => "井戸型ポテンシャル",
             "convex_lens" => "凸レンズと光軸",
             "torus" => "トーラス T²",

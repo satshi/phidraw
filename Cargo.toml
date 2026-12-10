@@ -4,6 +4,7 @@ members = [
     "crates/phidraw-math",
     "crates/phidraw-core",
     "crates/phidraw-wasm",
+    "crates/phidraw-cli",
 ]
 
 [workspace.package]

@@ -1,4 +1,6 @@
 pub mod engine;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fonts;
 pub mod geometry;
 pub mod json;
 pub mod model;
@@ -7,6 +9,7 @@ pub mod presets;
 pub mod svg;
 
 pub use engine::PhiDrawEngine;
+pub use model::MathFontPreset;
 pub use phidraw_math::FontSet;
 
 #[cfg(test)]
@@ -75,13 +78,15 @@ mod tests {
         assert!(matches!(doc.nodes[0].kind, model::NodeKind::Path { closed: true, .. }));
 
         let mut engine = PhiDrawEngine::new();
+        assert!(engine.doc.nodes.is_empty(), "default canvas should start blank");
+
+        engine.dispatch_json(r#"{"cmd":"insert_component","preset":"light_cone","cx":400,"cy":260}"#);
+        assert!(engine.doc.nodes.len() >= 7);
+
         let pdf_bytes = pdf::export_vector_pdf(&engine.doc);
         assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
         assert!(pdf_bytes.ends_with(b"%%EOF\n"));
         assert!(pdf_bytes.len() > 800);
-
-        engine.dispatch_json(r#"{"cmd":"insert_component","preset":"light_cone","cx":400,"cy":260}"#);
-        assert!(engine.doc.nodes.len() > 15);
     }
 
     #[test]
@@ -258,7 +263,7 @@ mod tests {
         let fonts_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web/public/fonts");
         assert!(engine.load_font(
             "math",
-            std::fs::read(format!("{fonts_dir}/latinmodern-math.otf")).unwrap()
+            std::fs::read(format!("{fonts_dir}/NewCMMath-Regular.otf")).unwrap()
         ));
         assert!(engine.load_font(
             "roman_regular",
@@ -333,5 +338,372 @@ mod tests {
         assert!(engine.doc.height < 120.0 && engine.doc.height > 95.0);
         engine.dispatch_json(r#"{"cmd":"undo"}"#);
         assert!((engine.doc.width - orig_w).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_curved_spring_wave_decorated_curves_and_custom_parts() {
+        let mut engine = PhiDrawEngine::new();
+        engine.dispatch_json(r#"{"cmd":"load_template","name":"blank"}"#);
+
+        // 1. Curved helical gluon spring & curved photon wave
+        engine.dispatch_json(
+            r##"{"cmd":"add_node","node":{"kind":"spring","x1":100,"y1":200,"x2":300,"y2":200,"coils":7,"amplitude":12,"lead":6,"helical":true,"curve":0}}"##,
+        );
+        let sp_id = engine.doc.nodes[0].id;
+        let straight_bbox = geometry::render_node_geometry(
+            &engine.doc.nodes[0],
+            &phidraw_math::MacroTable::with_physics_defaults(),
+        )
+        .bbox;
+
+        engine.dispatch_json(&format!(
+            r#"{{"cmd":"update_node","id":{sp_id},"patch":{{"curve":-65}}}}"#
+        ));
+        let curved_bbox = geometry::render_node_geometry(
+            &engine.doc.nodes[0],
+            &phidraw_math::MacroTable::with_physics_defaults(),
+        )
+        .bbox;
+        assert!(
+            curved_bbox.min_y < straight_bbox.min_y - 40.0 || curved_bbox.max_y > straight_bbox.max_y + 40.0,
+            "curved spring should arch well outside straight bbox: straight={straight_bbox:?} curved={curved_bbox:?}"
+        );
+
+        // 2. Curved wave + Arc with gluon decoration + Path with wave decoration
+        engine.dispatch_json(
+            r##"{"cmd":"add_node","node":{"kind":"wave","x1":100,"y1":320,"x2":300,"y2":320,"wavelengths":5,"amplitude":10,"curve":45}}"##,
+        );
+        engine.dispatch_json(
+            r##"{"cmd":"add_node","node":{"kind":"arc","cx":460,"cy":220,"r":70,"startDeg":-180,"endDeg":0,"arcMode":"open","style":{"decoKind":"gluon","decoCount":8,"decoAmplitude":10}}}"##,
+        );
+        engine.dispatch_json(
+            r##"{"cmd":"add_node","node":{"kind":"path","closed":false,"points":[{"x":400,"y":360,"inX":400,"inY":360,"outX":460,"outY":300,"mode":"smooth"},{"x":560,"y":360,"inX":500,"inY":420,"outX":560,"outY":360,"mode":"smooth"}],"style":{"decoKind":"wave","decoCount":6,"decoAmplitude":8}}}"##,
+        );
+
+        // SVG round-trip preserves curve and decoKind/decoCount/decoAmplitude
+        let exported = svg::export_svg(&engine.doc, true);
+        let reimported = svg::import_svg(&exported).expect("step3 roundtrip failed");
+        assert_eq!(reimported.nodes.len(), 4);
+        match reimported.nodes[0].kind {
+            model::NodeKind::Spring { curve, helical, .. } => {
+                assert!(helical);
+                assert!((curve - (-65.0)).abs() < 0.01);
+            }
+            _ => panic!("expected curved spring"),
+        }
+        match reimported.nodes[1].kind {
+            model::NodeKind::Wave { curve, .. } => assert!((curve - 45.0).abs() < 0.01),
+            _ => panic!("expected curved wave"),
+        }
+        assert_eq!(reimported.nodes[2].style.deco_kind, model::StrokeDecoKind::Gluon);
+        assert!((reimported.nodes[2].style.deco_count - 8.0).abs() < 0.01);
+        assert_eq!(reimported.nodes[3].style.deco_kind, model::StrokeDecoKind::Wave);
+
+        // 3. QCD gluon_loop preset inserts curved gluon arcs + auto-groups them
+        let before_preset = engine.doc.nodes.len();
+        engine.dispatch_json(r#"{"cmd":"insert_component","preset":"gluon_loop","cx":440,"cy":260}"#);
+        assert!(engine.doc.nodes.len() > before_preset + 5);
+        assert!(engine
+            .doc
+            .nodes
+            .iter()
+            .any(|n| matches!(n.kind, model::NodeKind::Arc { .. }) && n.style.deco_kind == model::StrokeDecoKind::Gluon));
+        let pdf_bytes = pdf::export_vector_pdf(&engine.doc);
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4") && pdf_bytes.len() > 2000);
+
+        // 4. insert_custom_component (My Parts): centers, remaps IDs/groups, auto-groups, and undoes cleanly
+        let custom_part_cmd = r##"{
+            "cmd":"insert_custom_component",
+            "name":"カスタム頂点",
+            "cx":200,
+            "cy":180,
+            "nodes":[
+                {"id":999,"name":"V","kind":"ellipse","cx":500,"cy":400,"rx":5,"ry":5,"groupPath":[],"style":{"fillKind":"solid","fillColor":"#0f172a","strokeEnabled":false}},
+                {"id":1000,"name":"G","kind":"spring","x1":500,"y1":400,"x2":600,"y2":400,"coils":5,"amplitude":10,"lead":4,"helical":true,"curve":24,"groupPath":[],"style":{"strokeColor":"#dc2626","strokeWidth":2}}
+            ]
+        }"##;
+        let count_before_part = engine.doc.nodes.len();
+        let res = engine.dispatch_json(custom_part_cmd);
+        let parsed = JsonVal::parse(&res).unwrap();
+        assert_eq!(parsed.get_bool("ok"), Some(true));
+        assert_eq!(engine.doc.nodes.len(), count_before_part + 2);
+        assert_eq!(engine.selected_ids.len(), 2);
+
+        let inserted = &engine.doc.nodes[count_before_part..];
+        assert_ne!(inserted[0].id, 999);
+        assert_eq!(inserted[0].group_path.len(), 1);
+        assert_eq!(inserted[0].group_path, inserted[1].group_path);
+        assert_eq!(
+            engine.doc.get_group_name(inserted[0].group_path[0]),
+            Some("カスタム頂点")
+        );
+        // Combined center of inserted part should be near (200, 180)
+        let macros = phidraw_math::MacroTable::with_physics_defaults();
+        let mut combined = geometry::BBox::default();
+        for (i, n) in inserted.iter().enumerate() {
+            let wb = geometry::render_node_geometry(n, &macros)
+                .bbox
+                .rotated_aabb(n.rotation_deg);
+            if i == 0 {
+                combined = wb;
+            } else {
+                combined.min_x = combined.min_x.min(wb.min_x);
+                combined.min_y = combined.min_y.min(wb.min_y);
+                combined.max_x = combined.max_x.max(wb.max_x);
+                combined.max_y = combined.max_y.max(wb.max_y);
+            }
+        }
+        let (ccx, ccy) = combined.center();
+        assert!((ccx - 200.0).abs() < 1.5 && (ccy - 180.0).abs() < 1.5, "got ({ccx},{ccy})");
+
+        // Single undo removes entire custom part
+        engine.dispatch_json(r#"{"cmd":"undo"}"#);
+        assert_eq!(engine.doc.nodes.len(), count_before_part);
+    }
+
+    #[test]
+    fn test_multistop_linear_and_radial_gradients_svg_and_pdf() {
+        let mut engine = PhiDrawEngine::new();
+        engine.dispatch_json(r#"{"cmd":"load_template","name":"blank"}"#);
+
+        // Linear gradient with custom angle (30 deg), shifted center (0.35, 0.65), and 4 stops
+        engine.dispatch_json(
+            r##"{
+                "cmd":"add_node",
+                "node":{
+                    "kind":"rect","x":80,"y":80,"w":220,"h":140,"rx":12,
+                    "style":{
+                        "fillKind":"gradient",
+                        "gradAngle":30,
+                        "gradCenterX":0.35,
+                        "gradCenterY":0.65,
+                        "gradRadius":0.6,
+                        "gradStops":[
+                            {"offset":0.0,"color":"#1d4ed8","opacity":1.0},
+                            {"offset":0.35,"color":"#38bdf8","opacity":0.85},
+                            {"offset":0.7,"color":"#fde047","opacity":1.0},
+                            {"offset":1.0,"color":"#dc2626","opacity":0.9}
+                        ]
+                    }
+                }
+            }"##,
+        );
+
+        // Radial gradient with custom center, off-center focal highlight, radius, and 3 stops
+        engine.dispatch_json(
+            r##"{
+                "cmd":"add_node",
+                "node":{
+                    "kind":"ellipse","cx":460,"cy":160,"rx":90,"ry":70,
+                    "style":{
+                        "fillKind":"radial",
+                        "gradCenterX":0.55,
+                        "gradCenterY":0.45,
+                        "gradFocalX":0.35,
+                        "gradFocalY":0.3,
+                        "gradRadius":0.65,
+                        "gradStops":[
+                            {"offset":0.0,"color":"#ffffff","opacity":1.0},
+                            {"offset":0.45,"color":"#60a5fa","opacity":1.0},
+                            {"offset":1.0,"color":"#1e3a8a","opacity":1.0}
+                        ]
+                    }
+                }
+            }"##,
+        );
+
+        let exported_svg = svg::export_svg(&engine.doc, true);
+        assert!(exported_svg.contains("<linearGradient "));
+        assert!(exported_svg.contains("<radialGradient "));
+        assert!(exported_svg.contains("stop-opacity=\"0.850\""));
+        assert!(exported_svg.contains("fx=\"35.00%\""));
+        assert!(exported_svg.contains("offset=\"70.00%\""));
+
+        // Lossless SVG round-trip
+        let reimported = svg::import_svg(&exported_svg).expect("gradient roundtrip failed");
+        assert_eq!(reimported.nodes.len(), 2);
+        let st0 = &reimported.nodes[0].style;
+        assert_eq!(st0.fill_kind, model::FillKind::LinearGradient);
+        assert!((st0.grad_angle - 30.0).abs() < 0.01);
+        assert!((st0.grad_center_x - 0.35).abs() < 0.01);
+        assert_eq!(st0.grad_stops.len(), 4);
+        assert!((st0.grad_stops[1].opacity - 0.85).abs() < 0.01);
+
+        let st1 = &reimported.nodes[1].style;
+        assert_eq!(st1.fill_kind, model::FillKind::RadialGradient);
+        assert!((st1.grad_focal_x - 0.35).abs() < 0.01);
+        assert!((st1.grad_radius - 0.65).abs() < 0.01);
+        assert_eq!(st1.grad_stops.len(), 3);
+
+        // Native PDF shading objects (Axial Type 2 + Radial Type 3 + Stitching Function Type 3)
+        let pdf_bytes = pdf::export_vector_pdf(&reimported);
+        let pdf_str = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_str.contains("/Shading <<"));
+        assert!(pdf_str.contains("/ShadingType 2"));
+        assert!(pdf_str.contains("/ShadingType 3"));
+        assert!(pdf_str.contains("/FunctionType 3"));
+        assert!(pdf_str.contains("/SH0 sh"));
+        assert!(pdf_str.contains("/SH1 sh"));
+    }
+
+    #[test]
+    fn test_inkscape_bezier_node_editing_commands() {
+        let mut engine = PhiDrawEngine::new();
+        engine.dispatch_json(r#"{"cmd":"load_template","name":"blank"}"#);
+
+        // Add a single cubic curve segment from (100,200) to (300,200) with symmetric arch handles
+        engine.dispatch_json(
+            r##"{
+                "cmd":"add_node",
+                "node":{
+                    "kind":"path","closed":false,
+                    "points":[
+                        {"x":100,"y":200,"inX":100,"inY":200,"outX":150,"outY":100,"mode":"corner"},
+                        {"x":300,"y":200,"inX":250,"inY":100,"outX":300,"outY":200,"mode":"corner"}
+                    ]
+                }
+            }"##,
+        );
+        let pid = engine.doc.nodes[0].id;
+
+        // Evaluate original curve at t = 0.4
+        let eval_orig = |t: f32| -> (f32, f32) {
+            let mt = 1.0 - t;
+            let x = mt * mt * mt * 100.0 + 3.0 * mt * mt * t * 150.0 + 3.0 * mt * t * t * 250.0 + t * t * t * 300.0;
+            let y = mt * mt * mt * 200.0 + 3.0 * mt * mt * t * 100.0 + 3.0 * mt * t * t * 100.0 + t * t * t * 200.0;
+            (x, y)
+        };
+        let (ex, ey) = eval_orig(0.4);
+
+        // 1. Insert vertex at t = 0.4 via exact de Casteljau subdivision
+        let res = engine.dispatch_json(&format!(
+            r#"{{"cmd":"insert_path_node","id":{pid},"segIndex":0,"t":0.4}}"#
+        ));
+        let parsed = JsonVal::parse(&res).unwrap();
+        assert_eq!(parsed.get_u64("insertedIndex"), Some(1));
+        if let model::NodeKind::Path { ref points, .. } = engine.doc.nodes[0].kind {
+            assert_eq!(points.len(), 3);
+            assert!((points[1].x - ex).abs() < 0.05 && (points[1].y - ey).abs() < 0.05);
+            assert_eq!(points[1].mode, model::BezierNodeMode::Smooth);
+        } else {
+            panic!("expected path");
+        }
+
+        // 2. Delete the newly inserted vertex -> recovers exact original handles closely
+        engine.dispatch_json(&format!(
+            r#"{{"cmd":"delete_path_nodes","id":{pid},"indices":[1]}}"#
+        ));
+        if let model::NodeKind::Path { ref points, .. } = engine.doc.nodes[0].kind {
+            assert_eq!(points.len(), 2);
+            assert!((points[0].out_x - 150.0).abs() < 15.0 && (points[0].out_y - 100.0).abs() < 15.0);
+        }
+
+        // 3. Insert midpoint, sharpen vertex ("sharp"), then smooth & symmetric
+        engine.dispatch_json(&format!(
+            r#"{{"cmd":"insert_path_nodes_midpoints","id":{pid},"indices":[0,1]}}"#
+        ));
+        engine.dispatch_json(&format!(
+            r#"{{"cmd":"set_path_node_mode","id":{pid},"indices":[1],"mode":"sharp"}}"#
+        ));
+        if let model::NodeKind::Path { ref points, .. } = engine.doc.nodes[0].kind {
+            assert_eq!(points[1].mode, model::BezierNodeMode::Corner);
+            assert!((points[1].in_x - points[1].x).abs() < 0.01);
+            assert!((points[1].out_x - points[1].x).abs() < 0.01);
+        }
+
+        engine.dispatch_json(&format!(
+            r#"{{"cmd":"set_path_node_mode","id":{pid},"indices":[1],"mode":"symmetric"}}"#
+        ));
+        if let model::NodeKind::Path { ref points, .. } = engine.doc.nodes[0].kind {
+            assert_eq!(points[1].mode, model::BezierNodeMode::Symmetric);
+            let lin = (points[1].in_x - points[1].x).hypot(points[1].in_y - points[1].y);
+            let lout = (points[1].out_x - points[1].x).hypot(points[1].out_y - points[1].y);
+            assert!(lin > 10.0 && (lin - lout).abs() < 0.1);
+        }
+
+        // 4. Segment to straight line, then back to curve
+        engine.dispatch_json(&format!(
+            r#"{{"cmd":"convert_path_segments","id":{pid},"indices":[0,1],"toCurve":false}}"#
+        ));
+        if let model::NodeKind::Path { ref points, .. } = engine.doc.nodes[0].kind {
+            assert!((points[0].out_x - points[0].x).abs() < 0.01);
+            assert!((points[1].in_x - points[1].x).abs() < 0.01);
+        }
+        engine.dispatch_json(&format!(
+            r#"{{"cmd":"convert_path_segments","id":{pid},"indices":[0,1],"toCurve":true}}"#
+        ));
+        if let model::NodeKind::Path { ref points, .. } = engine.doc.nodes[0].kind {
+            assert!((points[0].out_x - points[0].x).hypot(points[0].out_y - points[0].y) > 5.0);
+        }
+
+        // 5. Toggle closed & reverse path
+        engine.dispatch_json(&format!(r#"{{"cmd":"toggle_path_closed","id":{pid}}}"#));
+        assert!(matches!(engine.doc.nodes[0].kind, model::NodeKind::Path { closed: true, .. }));
+        let first_x_before = match &engine.doc.nodes[0].kind {
+            model::NodeKind::Path { points, .. } => points[0].x,
+            _ => 0.0,
+        };
+        engine.dispatch_json(&format!(r#"{{"cmd":"reverse_path","id":{pid}}}"#));
+        if let model::NodeKind::Path { ref points, .. } = engine.doc.nodes[0].kind {
+            assert!((points.last().unwrap().x - first_x_before).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn test_document_math_font_times_roundtrip_and_export() {
+        let mut engine = PhiDrawEngine::new();
+        let fonts_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/web/public/fonts");
+        assert!(engine.load_font(
+            "math",
+            std::fs::read(format!("{fonts_dir}/NewCMMath-Regular.otf")).unwrap()
+        ));
+        assert!(engine.load_font(
+            "roman_regular",
+            std::fs::read(format!("{fonts_dir}/lmroman10-regular.otf")).unwrap()
+        ));
+        assert!(engine.load_font(
+            "times_math",
+            std::fs::read(format!("{fonts_dir}/texgyretermes-math.otf")).unwrap()
+        ));
+        assert!(engine.load_font(
+            "times_regular",
+            std::fs::read(format!("{fonts_dir}/texgyretermes-regular.otf")).unwrap()
+        ));
+        assert!(engine.load_font(
+            "times_italic",
+            std::fs::read(format!("{fonts_dir}/texgyretermes-italic.otf")).unwrap()
+        ));
+
+        engine.load_template("feynman");
+        assert_eq!(engine.doc.math_font, MathFontPreset::ComputerModern);
+        let cm_pdf = pdf::export_vector_pdf_with_options(
+            &engine.doc,
+            Some(&engine.fonts),
+            &pdf::PdfExportOptions::default(),
+        );
+
+        // Switch document-wide math font to Times (TeX Gyre Termes)
+        let resp = engine.dispatch_json(r#"{"cmd":"update_doc","mathFont":"times"}"#);
+        assert!(resp.contains("\"mathFont\":\"times\""));
+        assert_eq!(engine.doc.math_font, MathFontPreset::Times);
+
+        // Round-trip SVG preserves mathFont and uses TeX Gyre Termes font-family in non-outlined SVG
+        let rt_svg = svg::export_svg(&engine.doc, true);
+        assert!(rt_svg.contains("TeX Gyre Termes"));
+        let reimported = svg::import_svg(&rt_svg).expect("reimport times svg");
+        assert_eq!(reimported.math_font, MathFontPreset::Times);
+
+        // Outlined Times PDF differs from CM PDF (authentic TeX Gyre Termes outlines!)
+        let times_pdf = pdf::export_vector_pdf_with_options(
+            &engine.doc,
+            Some(&engine.fonts),
+            &pdf::PdfExportOptions::default(),
+        );
+        assert!(times_pdf.starts_with(b"%PDF-1.4"));
+        assert_ne!(cm_pdf, times_pdf, "Times PDF outlines should differ from Computer Modern");
+
+        // Undo reverts mathFont cleanly back to ComputerModern
+        assert!(engine.undo());
+        assert_eq!(engine.doc.math_font, MathFontPreset::ComputerModern);
     }
 }

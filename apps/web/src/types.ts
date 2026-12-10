@@ -1,8 +1,16 @@
-export type FillKind = "none" | "solid" | "hatch" | "gradient";
+export type FillKind = "none" | "solid" | "hatch" | "gradient" | "radial";
 export type DashKind = "solid" | "dashed" | "dotted" | "dashdot";
 export type ArrowKind = "none" | "stealth" | "triangle" | "open" | "bar" | "circle";
+export type StrokeDecoKind = "none" | "wave" | "spring" | "gluon";
 export type ArcMode = "open" | "pie" | "chord";
 export type BezierNodeMode = "corner" | "smooth" | "symmetric";
+export type PathNodeEditMode = "sharp" | "corner" | "smooth" | "symmetric" | "auto";
+
+export interface GradientStop {
+  offset: number;
+  color: string;
+  opacity: number;
+}
 
 export type ToolId =
   | "select"
@@ -23,6 +31,13 @@ export interface ShapeStyle {
   fillColor2: string;
   hatchAngle: number;
   hatchSpacing: number;
+  gradAngle: number;
+  gradCenterX: number;
+  gradCenterY: number;
+  gradFocalX: number;
+  gradFocalY: number;
+  gradRadius: number;
+  gradStops: GradientStop[];
   strokeEnabled: boolean;
   strokeColor: string;
   strokeWidth: number;
@@ -30,6 +45,9 @@ export interface ShapeStyle {
   arrowStart: ArrowKind;
   arrowMid: ArrowKind;
   arrowEnd: ArrowKind;
+  decoKind: StrokeDecoKind;
+  decoCount: number;
+  decoAmplitude: number;
   opacity: number;
 }
 
@@ -123,6 +141,7 @@ export interface SceneNode {
   lead?: number;
   helical?: boolean;
   wavelengths?: number;
+  curve?: number;
   points?: BezierPoint[];
   closed?: boolean;
   source?: string;
@@ -140,6 +159,8 @@ export interface SnapGuide {
   label: string;
 }
 
+export type MathFontPreset = "cm" | "times";
+
 export interface DocSettings {
   width: number;
   height: number;
@@ -148,6 +169,7 @@ export interface DocSettings {
   showGrid: boolean;
   snapEnabled: boolean;
   latexPreamble: string;
+  mathFont: MathFontPreset;
 }
 
 export type DisplayUnit = "mm" | "pt" | "px";
@@ -155,6 +177,13 @@ export type DisplayUnit = "mm" | "pt" | "px";
 export interface ExportPrefs {
   autoCrop: boolean;
   cropMarginPt: number;
+}
+
+export interface CustomPart {
+  id: string;
+  name: string;
+  nodes: Record<string, unknown>[];
+  createdAt: number;
 }
 
 export interface SceneState {
