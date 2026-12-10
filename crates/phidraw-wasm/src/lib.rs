@@ -75,3 +75,32 @@ pub unsafe extern "C" fn phidraw_response_ptr(session: *const WasmSession) -> *c
     }
     (*session).last_response.as_ptr()
 }
+
+/// Loads raw OpenType CFF font bytes (e.g. `latinmodern-math.otf`, `lmroman10-*.otf`) into a named slot.
+/// Returns `1` on success, `0` on failure.
+///
+/// # Safety
+/// `session`, `(slot_ptr, slot_len)`, and `(data_ptr, data_len)` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn phidraw_load_font(
+    session: *mut WasmSession,
+    slot_ptr: *const u8,
+    slot_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> u32 {
+    if session.is_null() || slot_ptr.is_null() || data_ptr.is_null() || data_len == 0 {
+        return 0;
+    }
+    let sess = &mut *session;
+    let slot_bytes = std::slice::from_raw_parts(slot_ptr, slot_len);
+    let Ok(slot) = std::str::from_utf8(slot_bytes) else {
+        return 0;
+    };
+    let font_bytes = std::slice::from_raw_parts(data_ptr, data_len).to_vec();
+    if sess.engine.load_font(slot, font_bytes) {
+        1
+    } else {
+        0
+    }
+}

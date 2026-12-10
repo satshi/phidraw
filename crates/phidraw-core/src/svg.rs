@@ -1,17 +1,68 @@
-use phidraw_math::{FontRole, MacroTable};
+use phidraw_math::{FontRole, FontSet, MacroTable};
 
-use crate::geometry::render_node_geometry;
+use crate::geometry::{compute_content_bbox, render_node_geometry_with_fonts};
 use crate::json::JsonVal;
 use crate::model::{
     ArcMode, ArrowKind, BezierPoint, DashKind, Document, FillKind, Node, NodeKind, ShapeStyle,
 };
 
+#[derive(Clone, Debug)]
+pub struct SvgExportOptions {
+    pub include_metadata: bool,
+    pub outline_text: bool,
+    pub crop_margin_px: Option<f32>,
+    pub physical_mm: bool,
+}
+
+impl Default for SvgExportOptions {
+    fn default() -> Self {
+        Self {
+            include_metadata: true,
+            outline_text: false,
+            crop_margin_px: None,
+            physical_mm: false,
+        }
+    }
+}
+
 /// Exports the document as a standards-compliant SVG 1.1 string.
 /// When `include_metadata` is true, embeds `xmlns:phi="https://phidraw.app/ns/1.0"` attributes
 /// so reopening the `.svg` in PhiDraw restores 100% live-editable LaTeX math and physics primitives.
 pub fn export_svg(doc: &Document, include_metadata: bool) -> String {
+    export_svg_with_options(
+        doc,
+        None,
+        &SvgExportOptions {
+            include_metadata,
+            ..SvgExportOptions::default()
+        },
+    )
+}
+
+/// Exports SVG with optional font-based vector text outlining, tight content cropping, and physical `mm` units.
+pub fn export_svg_with_options(
+    doc: &Document,
+    fonts: Option<&FontSet>,
+    opts: &SvgExportOptions,
+) -> String {
     let mut macros = MacroTable::with_physics_defaults();
     macros.parse_preamble(&doc.latex_preamble);
+
+    let (crop_ox, crop_oy, out_w, out_h) = if let Some(margin) = opts.crop_margin_px {
+        if let Some(cb) = compute_content_bbox(doc, None, &macros, fonts) {
+            let m = margin.max(0.0);
+            (
+                cb.min_x - m,
+                cb.min_y - m,
+                (cb.width() + m * 2.0).max(20.0),
+                (cb.height() + m * 2.0).max(20.0),
+            )
+        } else {
+            (0.0, 0.0, doc.width.max(40.0), doc.height.max(40.0))
+        }
+    } else {
+        (0.0, 0.0, doc.width.max(40.0), doc.height.max(40.0))
+    };
 
     let mut defs = String::new();
     let mut body = String::new();
@@ -20,7 +71,7 @@ pub fn export_svg(doc: &Document, include_metadata: bool) -> String {
         if !node.visible {
             continue;
         }
-        let geom = render_node_geometry(node, &macros);
+        let geom = render_node_geometry_with_fonts(node, &macros, fonts);
         let (cx, cy) = geom.bbox.center();
 
         // Generate fill paint reference (<pattern> for diagonal hatching or <linearGradient>)
@@ -67,7 +118,7 @@ pub fn export_svg(doc: &Document, include_metadata: bool) -> String {
         if (node.style.opacity - 1.0).abs() > 1e-3 {
             g_attrs.push_str(&format!(" opacity=\"{:.3}\"", node.style.opacity));
         }
-        if include_metadata {
+        if opts.include_metadata {
             let meta_json = serialize_node_for_roundtrip(node).to_json_string();
             g_attrs.push_str(&format!(
                 " phi:kind=\"{}\" phi:data=\"{}\"",
@@ -132,15 +183,65 @@ pub fn export_svg(doc: &Document, include_metadata: bool) -> String {
             for g in &tl.glyphs {
                 let family = match g.role {
                     FontRole::MathSerif => {
-                        "'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
+                        "'Latin Modern Roman', 'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
                     }
                     FontRole::Body => {
-                        "'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'STIX Two Text', serif"
+                        "'Latin Modern Roman', 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'STIX Two Text', serif"
                     }
                 };
                 let f_style = if g.italic { "italic" } else { "normal" };
                 let f_weight = if g.bold { "700" } else { "400" };
                 let fill_c = g.color.as_deref().unwrap_or(color.as_str());
+
+                if opts.outline_text {
+                    if let Some(fset) = fonts {
+                        let mut cur_x = *x + g.x;
+                        let baseline_y = *y + g.y;
+                        for ch in g.text.chars() {
+                            if ch == ' ' || ch == '\u{00A0}' {
+                                let sp = fset
+                                    .measure_char_em(' ', g.role, g.italic, g.bold)
+                                    .unwrap_or(0.28);
+                                cur_x += sp * g.font_size;
+                                continue;
+                            }
+                            if let Some((font, gid)) =
+                                fset.resolve_glyph(ch, g.role, g.italic, g.bold)
+                            {
+                                let adv = font.advance_em(gid) * g.font_size;
+                                if let Some(d) =
+                                    font.glyph_outline_svg(gid, cur_x, baseline_y, g.font_size)
+                                {
+                                    if !d.is_empty() {
+                                        body.push_str(&format!(
+                                            "    <path d=\"{d}\" fill=\"{}\" stroke=\"none\" />\n",
+                                            xml_escape(fill_c)
+                                        ));
+                                    }
+                                }
+                                cur_x += adv;
+                            } else {
+                                let (w, _) = phidraw_math::symbols::char_metrics(ch, g.italic);
+                                let mut single = String::new();
+                                single.push(ch);
+                                body.push_str(&format!(
+                                    "    <text x=\"{:.2}\" y=\"{:.2}\" fill=\"{}\" font-family=\"{}\" font-size=\"{:.2}\" font-style=\"{}\" font-weight=\"{}\" xml:space=\"preserve\">{}</text>\n",
+                                    cur_x,
+                                    baseline_y,
+                                    xml_escape(fill_c),
+                                    family,
+                                    g.font_size,
+                                    f_style,
+                                    f_weight,
+                                    xml_escape(&single)
+                                ));
+                                cur_x += w * g.font_size;
+                            }
+                        }
+                        continue;
+                    }
+                }
+
                 body.push_str(&format!(
                     "    <text x=\"{:.2}\" y=\"{:.2}\" fill=\"{}\" font-family=\"{}\" font-size=\"{:.2}\" font-style=\"{}\" font-weight=\"{}\" xml:space=\"preserve\">{}</text>\n",
                     x + g.x,
@@ -176,20 +277,28 @@ pub fn export_svg(doc: &Document, include_metadata: bool) -> String {
 
     let mut out = String::with_capacity(body.len() + defs.len() + 512);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    if include_metadata {
+    let (w_attr, h_attr) = if opts.physical_mm {
+        let px_to_mm = 25.4 / 96.0;
+        (
+            format!("{:.2}mm", out_w * px_to_mm),
+            format!("{:.2}mm", out_h * px_to_mm),
+        )
+    } else {
+        (format!("{:.2}", out_w), format!("{:.2}", out_h))
+    };
+
+    if opts.include_metadata {
         let doc_meta = serialize_doc_meta(doc).to_json_string();
         out.push_str(&format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:phi=\"https://phidraw.app/ns/1.0\" width=\"{:.0}\" height=\"{:.0}\" viewBox=\"0 0 {:.0} {:.0}\" phi:doc=\"{}\">\n",
-            doc.width,
-            doc.height,
-            doc.width,
-            doc.height,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:phi=\"https://phidraw.app/ns/1.0\" width=\"{w_attr}\" height=\"{h_attr}\" viewBox=\"0 0 {:.2} {:.2}\" phi:doc=\"{}\">\n",
+            out_w,
+            out_h,
             xml_escape(&doc_meta)
         ));
     } else {
         out.push_str(&format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" viewBox=\"0 0 {:.0} {:.0}\">\n",
-            doc.width, doc.height, doc.width, doc.height
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_attr}\" height=\"{h_attr}\" viewBox=\"0 0 {:.2} {:.2}\">\n",
+            out_w, out_h
         ));
     }
 
@@ -206,7 +315,17 @@ pub fn export_svg(doc: &Document, include_metadata: bool) -> String {
         ));
     }
 
+    let has_crop = crop_ox.abs() > 1e-3 || crop_oy.abs() > 1e-3;
+    if has_crop {
+        out.push_str(&format!(
+            "  <g transform=\"translate({:.2} {:.2})\">\n",
+            -crop_ox, -crop_oy
+        ));
+    }
     out.push_str(&body);
+    if has_crop {
+        out.push_str("  </g>\n");
+    }
     out.push_str("</svg>\n");
     out
 }
@@ -234,6 +353,14 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                 if let Some(pre) = val.get_str("latexPreamble") {
                     doc.latex_preamble = pre.to_string();
                 }
+                if let Some(JsonVal::Obj(gn_map)) = val.get("groupNames") {
+                    for (k, v) in gn_map {
+                        if let (Ok(gid), Some(name)) = (k.parse::<u64>(), v.as_str()) {
+                            doc.set_group_name(gid, name.to_string());
+                            doc.next_id = doc.next_id.max(gid + 1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -252,6 +379,9 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                         node.id = doc.alloc_id();
                     } else {
                         doc.next_id = doc.next_id.max(node.id + 1);
+                    }
+                    for &gid in &node.group_path {
+                        doc.next_id = doc.next_id.max(gid + 1);
                     }
                     doc.nodes.push(node);
                     restored_any_phi = true;
@@ -322,6 +452,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                         id,
                         name: format!("Rect {id}"),
                         layer: "Layer 1".to_string(),
+                        group_path: Vec::new(),
                         visible: true,
                         locked: false,
                         rotation_deg: 0.0,
@@ -340,6 +471,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                         id,
                         name: format!("Circle {id}"),
                         layer: "Layer 1".to_string(),
+                        group_path: Vec::new(),
                         visible: true,
                         locked: false,
                         rotation_deg: 0.0,
@@ -359,6 +491,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                         id,
                         name: format!("Ellipse {id}"),
                         layer: "Layer 1".to_string(),
+                        group_path: Vec::new(),
                         visible: true,
                         locked: false,
                         rotation_deg: 0.0,
@@ -377,6 +510,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                     id,
                     name: format!("Line {id}"),
                     layer: "Layer 1".to_string(),
+                    group_path: Vec::new(),
                     visible: true,
                     locked: false,
                     rotation_deg: 0.0,
@@ -393,6 +527,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                             id,
                             name: format!("Path {id}"),
                             layer: "Layer 1".to_string(),
+                            group_path: Vec::new(),
                             visible: true,
                             locked: false,
                             rotation_deg: 0.0,
@@ -418,6 +553,7 @@ pub fn import_svg(svg_text: &str) -> Result<Document, String> {
                             id,
                             name: format!("Text {id}"),
                             layer: "Layer 1".to_string(),
+                            group_path: Vec::new(),
                             visible: true,
                             locked: false,
                             rotation_deg: 0.0,
@@ -445,6 +581,13 @@ fn serialize_doc_meta(doc: &Document) -> JsonVal {
     o.insert("background", JsonVal::Str(doc.background.clone()));
     o.insert("gridSize", JsonVal::Num(doc.grid_size as f64));
     o.insert("latexPreamble", JsonVal::Str(doc.latex_preamble.clone()));
+    if !doc.group_names.is_empty() {
+        let mut gn = JsonVal::obj();
+        for (gid, name) in &doc.group_names {
+            gn.insert(&gid.to_string(), JsonVal::Str(name.clone()));
+        }
+        o.insert("groupNames", gn);
+    }
     o
 }
 
@@ -453,6 +596,15 @@ pub fn serialize_node_for_roundtrip(node: &Node) -> JsonVal {
     o.insert("id", JsonVal::Num(node.id as f64));
     o.insert("name", JsonVal::Str(node.name.clone()));
     o.insert("layer", JsonVal::Str(node.layer.clone()));
+    o.insert(
+        "groupPath",
+        JsonVal::Arr(
+            node.group_path
+                .iter()
+                .map(|&gid| JsonVal::Num(gid as f64))
+                .collect(),
+        ),
+    );
     o.insert("visible", JsonVal::Bool(node.visible));
     o.insert("locked", JsonVal::Bool(node.locked));
     o.insert("rotationDeg", JsonVal::Num(node.rotation_deg as f64));
@@ -630,10 +782,16 @@ pub fn deserialize_node_from_roundtrip(v: &JsonVal) -> Option<Node> {
     };
 
     let _ = (ArrowKind::None, DashKind::Solid);
+    let group_path: Vec<u64> = v
+        .get("groupPath")
+        .and_then(|g| g.as_arr())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default();
     Some(Node {
         id: v.get_u64("id").unwrap_or(0),
         name: v.get_str("name").unwrap_or("Object").to_string(),
         layer: v.get_str("layer").unwrap_or("Layer 1").to_string(),
+        group_path,
         visible: v.get_bool("visible").unwrap_or(true),
         locked: v.get_bool("locked").unwrap_or(false),
         rotation_deg: v.get_f32("rotationDeg").unwrap_or(0.0),

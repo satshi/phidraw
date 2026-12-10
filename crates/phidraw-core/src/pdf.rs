@@ -1,18 +1,77 @@
 use std::f32::consts::PI;
 
-use phidraw_math::MacroTable;
+use phidraw_math::{FontSet, MacroTable};
 
-use crate::geometry::render_node_geometry;
+use crate::geometry::{compute_content_bbox, render_node_geometry_with_fonts};
 use crate::model::{DashKind, Document, FillKind, NodeKind};
+
+#[derive(Clone, Debug)]
+pub struct PdfExportOptions {
+    /// When `Some(margin_px)`, tightly crops the PDF page to visible content plus `margin_px` on each side.
+    pub crop_margin_px: Option<f32>,
+    /// Physical PDF points per SVG/CSS pixel (`0.75` = exact 72 pt/in at 96 dpi).
+    pub pt_per_px: f32,
+}
+
+impl Default for PdfExportOptions {
+    fn default() -> Self {
+        Self {
+            crop_margin_px: None,
+            pt_per_px: 0.75,
+        }
+    }
+}
 
 /// Generates a standalone vector PDF 1.4 binary (`%PDF-1.4`) from the PhiDraw scene.
 pub fn export_vector_pdf(doc: &Document) -> Vec<u8> {
+    export_vector_pdf_with_options(doc, None, &PdfExportOptions::default())
+}
+
+/// Generates a publication-grade vector PDF 1.4 binary with optional real OpenType glyph outlines
+/// (Latin Modern Math + Japanese CJK), transparency (`ExtGState`), physical `pt` sizing, and content auto-cropping.
+pub fn export_vector_pdf_with_options(
+    doc: &Document,
+    fonts: Option<&FontSet>,
+    opts: &PdfExportOptions,
+) -> Vec<u8> {
     let mut macros = MacroTable::with_physics_defaults();
     macros.parse_preamble(&doc.latex_preamble);
 
-    let w = doc.width.max(100.0);
-    let h = doc.height.max(100.0);
-    let mut stream = String::with_capacity(4096);
+    let (crop_ox, crop_oy, w, h) = if let Some(margin) = opts.crop_margin_px {
+        if let Some(cb) = compute_content_bbox(doc, None, &macros, fonts) {
+            let m = margin.max(0.0);
+            (
+                cb.min_x - m,
+                cb.min_y - m,
+                (cb.width() + m * 2.0).max(20.0),
+                (cb.height() + m * 2.0).max(20.0),
+            )
+        } else {
+            (0.0, 0.0, doc.width.max(40.0), doc.height.max(40.0))
+        }
+    } else {
+        (0.0, 0.0, doc.width.max(40.0), doc.height.max(40.0))
+    };
+
+    let scale = opts.pt_per_px.clamp(0.1, 4.0);
+    let page_w_pt = w * scale;
+    let page_h_pt = h * scale;
+
+    // Collect distinct non-opaque alpha states for PDF 1.4 ExtGState resources
+    let mut alpha_states: Vec<u8> = Vec::new();
+    for node in &doc.nodes {
+        if node.visible && node.style.opacity < 0.995 {
+            let pct = (node.style.opacity.clamp(0.05, 1.0) * 100.0).round() as u8;
+            if pct < 100 && !alpha_states.contains(&pct) {
+                alpha_states.push(pct);
+            }
+        }
+    }
+
+    let mut stream = String::with_capacity(8192);
+
+    // Global scale from CSS px -> physical PDF points (72pt / 96px = 0.75)
+    stream.push_str(&format!("q {:.6} 0 0 {:.6} 0 0 cm\n", scale, scale));
 
     // Round caps & joins
     stream.push_str("1 J 1 j\n");
@@ -26,14 +85,29 @@ pub fn export_vector_pdf(doc: &Document) -> Vec<u8> {
         ));
     }
 
+    // Apply crop origin shift inside scaled pixel space
+    let has_crop = crop_ox.abs() > 1e-3 || crop_oy.abs() > 1e-3;
+    if has_crop {
+        stream.push_str(&format!(
+            "q 1 0 0 1 {:.3} {:.3} cm\n",
+            -crop_ox, crop_oy
+        ));
+    }
+
     for node in &doc.nodes {
         if !node.visible {
             continue;
         }
-        let geom = render_node_geometry(node, &macros);
+        let geom = render_node_geometry_with_fonts(node, &macros, fonts);
         let (cx, cy) = geom.bbox.center();
 
         stream.push_str("q\n");
+        if node.style.opacity < 0.995 {
+            let pct = (node.style.opacity.clamp(0.05, 1.0) * 100.0).round() as u8;
+            if let Some(gs_idx) = alpha_states.iter().position(|&p| p == pct) {
+                stream.push_str(&format!("/GS{gs_idx} gs\n"));
+            }
+        }
         // Optional node rotation around bbox center (in PDF coords where y_pdf = h - y)
         if node.rotation_deg.abs() > 1e-3 {
             let pdf_cx = cx;
@@ -185,14 +259,72 @@ pub fn export_vector_pdf(doc: &Document) -> Vec<u8> {
             for g in &tl.glyphs {
                 let col = g.color.as_deref().unwrap_or(color.as_str());
                 let (gr, gg, gb) = parse_hex_rgb(col);
-                write_pdf_glyph_run(*x + g.x, h - (*y + g.y), &g.text, g.font_size, g.italic, g.bold, (gr, gg, gb), &mut stream);
+                if let Some(fset) = fonts.filter(|f| f.has_any()) {
+                    let mut cur_x = *x + g.x;
+                    let baseline_y = *y + g.y;
+                    stream.push_str(&format!("{:.3} {:.3} {:.3} rg\n", gr, gg, gb));
+                    for ch in g.text.chars() {
+                        if ch == ' ' || ch == '\u{00A0}' {
+                            let sp = fset
+                                .measure_char_em(' ', g.role, g.italic, g.bold)
+                                .unwrap_or(0.28);
+                            cur_x += sp * g.font_size;
+                            continue;
+                        }
+                        if let Some((font, gid)) =
+                            fset.resolve_glyph(ch, g.role, g.italic, g.bold)
+                        {
+                            let adv = font.advance_em(gid) * g.font_size;
+                            if let Some(d) =
+                                font.glyph_outline_svg(gid, cur_x, baseline_y, g.font_size)
+                            {
+                                if !d.is_empty() {
+                                    write_pdf_path_from_svg(&d, h, &mut stream);
+                                    stream.push_str("f\n");
+                                }
+                            }
+                            cur_x += adv;
+                        } else {
+                            let mut single = String::new();
+                            single.push(ch);
+                            write_pdf_glyph_run(
+                                cur_x,
+                                h - baseline_y,
+                                &single,
+                                g.font_size,
+                                g.italic,
+                                g.bold,
+                                (gr, gg, gb),
+                                &mut stream,
+                            );
+                            let (cw, _) = phidraw_math::symbols::char_metrics(ch, g.italic);
+                            cur_x += cw * g.font_size;
+                        }
+                    }
+                } else {
+                    write_pdf_glyph_run(
+                        *x + g.x,
+                        h - (*y + g.y),
+                        &g.text,
+                        g.font_size,
+                        g.italic,
+                        g.bold,
+                        (gr, gg, gb),
+                        &mut stream,
+                    );
+                }
             }
         }
 
         stream.push_str("Q\n");
     }
 
-    assemble_pdf_document(w, h, stream.as_bytes())
+    if has_crop {
+        stream.push_str("Q\n");
+    }
+    stream.push_str("Q\n");
+
+    assemble_pdf_document(page_w_pt, page_h_pt, &alpha_states, stream.as_bytes())
 }
 
 fn write_pdf_glyph_run(
@@ -459,7 +591,12 @@ fn write_pdf_path_from_svg(d: &str, page_h: f32, out: &mut String) {
     }
 }
 
-fn assemble_pdf_document(w: f32, h: f32, content_stream: &[u8]) -> Vec<u8> {
+fn assemble_pdf_document(
+    w: f32,
+    h: f32,
+    alpha_states: &[u8],
+    content_stream: &[u8],
+) -> Vec<u8> {
     let mut pdf: Vec<u8> = Vec::with_capacity(content_stream.len() + 1024);
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
@@ -471,6 +608,18 @@ fn assemble_pdf_document(w: f32, h: f32, content_stream: &[u8]) -> Vec<u8> {
         pdf.extend_from_slice(body);
         pdf.extend_from_slice(b"\nendobj\n");
     };
+
+    let mut ext_gstate_res = String::new();
+    if !alpha_states.is_empty() {
+        ext_gstate_res.push_str(" /ExtGState <<");
+        for (i, &pct) in alpha_states.iter().enumerate() {
+            let a = pct as f32 / 100.0;
+            ext_gstate_res.push_str(&format!(
+                " /GS{i} << /Type /ExtGState /ca {a:.2} /CA {a:.2} >>"
+            ));
+        }
+        ext_gstate_res.push_str(" >>");
+    }
 
     write_obj(&mut pdf, &mut offsets, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
     write_obj(
@@ -484,8 +633,8 @@ fn assemble_pdf_document(w: f32, h: f32, content_stream: &[u8]) -> Vec<u8> {
         &mut offsets,
         3,
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >> >> /Contents 4 0 R >>",
-            w, h
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >>{} >> /Contents 4 0 R >>",
+            w, h, ext_gstate_res
         )
         .as_bytes(),
     );

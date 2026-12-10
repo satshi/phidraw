@@ -1,4 +1,5 @@
 use crate::macros::MacroTable;
+use crate::otf::FontSet;
 use crate::parser::{
     parse_latex_math, segment_mixed_text, AccentKind, DelimKind, ExtArrowKind, FracStyleOverride,
     MathFontStyle, MathNode, MatrixKind, Segment,
@@ -76,13 +77,14 @@ impl MathStyle {
 }
 
 #[derive(Clone, Copy)]
-struct LayoutCtx {
+struct LayoutCtx<'a> {
     base_size: f32,
     style: MathStyle,
     font_override: MathFontStyle,
+    fonts: Option<&'a FontSet>,
 }
 
-impl LayoutCtx {
+impl<'a> LayoutCtx<'a> {
     fn fs(self) -> f32 {
         self.base_size * self.style.scale()
     }
@@ -137,6 +139,15 @@ impl MathBox {
 }
 
 pub fn layout_rich_text(source: &str, base_font_size: f32, macros: &MacroTable) -> RichTextLayout {
+    layout_rich_text_with_fonts(source, base_font_size, macros, None)
+}
+
+pub fn layout_rich_text_with_fonts(
+    source: &str,
+    base_font_size: f32,
+    macros: &MacroTable,
+    fonts: Option<&FontSet>,
+) -> RichTextLayout {
     let fs = base_font_size.max(4.0);
     let lines = segment_mixed_text(source);
 
@@ -171,7 +182,7 @@ pub fn layout_rich_text(source: &str, base_font_size: f32, macros: &MacroTable) 
         for seg in segs {
             match seg {
                 Segment::Text(txt) => {
-                    let tb = layout_plain_text_run(&txt, fs, FontRole::Body);
+                    let tb = layout_plain_text_run(&txt, fs, FontRole::Body, fonts);
                     max_ascent = max_ascent.max(tb.ascent);
                     max_descent = max_descent.max(tb.descent);
                     let adv = tb.width;
@@ -186,6 +197,7 @@ pub fn layout_rich_text(source: &str, base_font_size: f32, macros: &MacroTable) 
                             base_size: fs,
                             style: MathStyle::Text,
                             font_override: MathFontStyle::Default,
+                            fonts,
                         },
                     );
                     let pad = if cursor_x > 0.0 { fs * 0.06 } else { 0.0 };
@@ -204,6 +216,7 @@ pub fn layout_rich_text(source: &str, base_font_size: f32, macros: &MacroTable) 
                             base_size: fs * 1.06,
                             style: MathStyle::Display,
                             font_override: MathFontStyle::Default,
+                            fonts,
                         },
                     );
                     max_ascent = max_ascent.max(mb.ascent + fs * 0.15);
@@ -266,12 +279,20 @@ fn out_line_marker() -> usize {
     0
 }
 
-fn layout_plain_text_run(txt: &str, fs: f32, role: FontRole) -> MathBox {
+fn layout_plain_text_run(
+    txt: &str,
+    fs: f32,
+    role: FontRole,
+    fonts: Option<&FontSet>,
+) -> MathBox {
     let mut w = 0.0f32;
     for ch in txt.chars() {
-        let (cw, _) = char_metrics(ch, false);
-        // Plain prose Latin characters are slightly narrower than wide math symbols
-        let adj = if ch.is_ascii_alphabetic() { cw * 0.96 } else { cw };
+        let adj = if let Some(real_em) = fonts.and_then(|f| f.measure_char_em(ch, role, false, false)) {
+            real_em
+        } else {
+            let (cw, _) = char_metrics(ch, false);
+            if ch.is_ascii_alphabetic() { cw * 0.96 } else { cw }
+        };
         w += adj * fs;
     }
     MathBox {
@@ -431,7 +452,11 @@ fn layout_node(node: &MathNode, ctx: LayoutCtx) -> MathBox {
             let mut width = 0.0f32;
             let mut last_ic = 0.0f32;
             for ch in mapped_text.chars() {
-                let (cw, ic) = char_metrics(ch, use_italic);
+                let (fallback_w, ic) = char_metrics(ch, use_italic);
+                let cw = ctx
+                    .fonts
+                    .and_then(|f| f.measure_char_em(ch, role, use_italic, use_bold))
+                    .unwrap_or(fallback_w);
                 width += cw * fs;
                 last_ic = ic * fs;
             }
@@ -458,8 +483,11 @@ fn layout_node(node: &MathNode, ctx: LayoutCtx) -> MathBox {
         MathNode::FunctionOp { name, .. } => {
             let mut width = 0.0f32;
             for ch in name.chars() {
-                let (cw, _) = char_metrics(ch, false);
-                width += cw * 0.94 * fs;
+                let cw = ctx
+                    .fonts
+                    .and_then(|f| f.measure_char_em(ch, FontRole::MathSerif, false, false))
+                    .unwrap_or_else(|| char_metrics(ch, false).0 * 0.94);
+                width += cw * fs;
             }
             MathBox {
                 width,

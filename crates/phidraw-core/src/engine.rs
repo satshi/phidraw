@@ -1,7 +1,11 @@
-use phidraw_math::{layout_rich_text, FontRole, MacroTable};
+use std::collections::BTreeMap;
+use std::f32::consts::PI;
+
+use phidraw_math::{layout_rich_text_with_fonts, FontRole, FontSet, MacroTable};
 
 use crate::geometry::{
-    boolean_combine, compute_snap, convert_node_to_path, hit_test_node, render_node_geometry, BBox,
+    boolean_combine, compute_content_bbox, compute_snap, compute_snap_bbox, convert_node_to_path,
+    hit_test_node, node_world_bbox, render_node_geometry, render_node_geometry_with_fonts, BBox,
     BoolOp, SnapGuide,
 };
 use crate::json::JsonVal;
@@ -9,8 +13,10 @@ use crate::model::{
     ArcMode, ArrowKind, BezierNodeMode, BezierPoint, DashKind, Document, FillKind, Node, NodeKind,
     ShapeStyle,
 };
+use crate::pdf::{export_vector_pdf_with_options, PdfExportOptions};
 use crate::svg::{
-    deserialize_node_from_roundtrip, export_svg, import_svg, serialize_node_for_roundtrip,
+    deserialize_node_from_roundtrip, export_svg_with_options, import_svg,
+    serialize_node_for_roundtrip, SvgExportOptions,
 };
 
 const MAX_UNDO_STEPS: usize = 100;
@@ -18,9 +24,12 @@ const MAX_UNDO_STEPS: usize = 100;
 pub struct PhiDrawEngine {
     pub doc: Document,
     pub selected_ids: Vec<u64>,
+    pub active_group_id: Option<u64>,
     pub undo_stack: Vec<Document>,
     pub redo_stack: Vec<Document>,
     pub active_guides: Vec<SnapGuide>,
+    pub transform_baseline: Option<Document>,
+    pub fonts: FontSet,
 }
 
 impl Default for PhiDrawEngine {
@@ -28,9 +37,12 @@ impl Default for PhiDrawEngine {
         let mut eng = Self {
             doc: Document::default(),
             selected_ids: Vec::new(),
+            active_group_id: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             active_guides: Vec::new(),
+            transform_baseline: None,
+            fonts: FontSet::new(),
         };
         eng.load_template("feynman");
         eng.undo_stack.clear();
@@ -42,6 +54,18 @@ impl Default for PhiDrawEngine {
 impl PhiDrawEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn load_font(&mut self, slot: &str, bytes: Vec<u8>) -> bool {
+        self.fonts.load_font(slot, bytes)
+    }
+
+    fn opt_fonts(&self) -> Option<&FontSet> {
+        if self.fonts.has_any() {
+            Some(&self.fonts)
+        } else {
+            None
+        }
     }
 
     pub fn macros(&self) -> MacroTable {
@@ -65,7 +89,9 @@ impl PhiDrawEngine {
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.doc.clone());
             self.doc = prev;
+            self.transform_baseline = None;
             self.retain_valid_selection();
+            self.validate_active_group();
             true
         } else {
             false
@@ -76,7 +102,9 @@ impl PhiDrawEngine {
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.doc.clone());
             self.doc = next;
+            self.transform_baseline = None;
             self.retain_valid_selection();
+            self.validate_active_group();
             true
         } else {
             false
@@ -86,6 +114,77 @@ impl PhiDrawEngine {
     fn retain_valid_selection(&mut self) {
         self.selected_ids
             .retain(|id| self.doc.nodes.iter().any(|n| n.id == *id));
+    }
+
+    fn validate_active_group(&mut self) {
+        if let Some(ag) = self.active_group_id {
+            let exists = self.doc.nodes.iter().any(|n| n.group_path.contains(&ag));
+            if !exists {
+                self.active_group_id = None;
+            }
+        }
+    }
+
+    fn active_group_depth(&self) -> usize {
+        let Some(ag) = self.active_group_id else {
+            return 0;
+        };
+        for n in &self.doc.nodes {
+            if let Some(pos) = n.group_path.iter().position(|&g| g == ag) {
+                return pos + 1;
+            }
+        }
+        0
+    }
+
+    fn active_group_prefix(&self) -> Vec<u64> {
+        let Some(ag) = self.active_group_id else {
+            return Vec::new();
+        };
+        for n in &self.doc.nodes {
+            if let Some(pos) = n.group_path.iter().position(|&g| g == ag) {
+                return n.group_path[..=pos].to_vec();
+            }
+        }
+        Vec::new()
+    }
+
+    fn node_in_active_scope(&self, node: &Node) -> bool {
+        match self.active_group_id {
+            None => true,
+            Some(ag) => node.group_path.contains(&ag),
+        }
+    }
+
+    /// Expands a set of node IDs to include all visible, unlocked siblings sharing a group
+    /// at the current editing depth (`active_group_depth`).
+    fn expand_ids_for_groups(&self, raw_ids: &[u64]) -> Vec<u64> {
+        let depth = self.active_group_depth();
+        let mut target_groups: Vec<u64> = Vec::new();
+        for &id in raw_ids {
+            if let Some(node) = self.doc.nodes.iter().find(|n| n.id == id) {
+                if let Some(&gid) = node.group_path.get(depth) {
+                    if !target_groups.contains(&gid) {
+                        target_groups.push(gid);
+                    }
+                }
+            }
+        }
+        let mut expanded = Vec::new();
+        for node in &self.doc.nodes {
+            let directly = raw_ids.contains(&node.id);
+            let via_group = node.visible
+                && !node.locked
+                && node
+                    .group_path
+                    .get(depth)
+                    .map(|g| target_groups.contains(g))
+                    .unwrap_or(false);
+            if directly || via_group {
+                expanded.push(node.id);
+            }
+        }
+        expanded
     }
 
     pub fn dispatch_json(&mut self, request_str: &str) -> String {
@@ -105,13 +204,21 @@ impl PhiDrawEngine {
 
             "begin_transaction" => {
                 self.push_undo();
+                self.transform_baseline = Some(self.doc.clone());
                 let mut r = JsonVal::obj();
                 r.insert("ok", JsonVal::Bool(true));
                 r.to_json_string()
             }
 
+            "end_transaction" => {
+                self.transform_baseline = None;
+                self.active_guides.clear();
+                self.scene_to_json().to_json_string()
+            }
+
             "clear_guides" => {
                 self.active_guides.clear();
+                self.transform_baseline = None;
                 self.scene_to_json().to_json_string()
             }
 
@@ -132,6 +239,8 @@ impl PhiDrawEngine {
                 let name = req.get_str("name").unwrap_or("blank");
                 self.load_template(name);
                 self.selected_ids.clear();
+                self.active_group_id = None;
+                self.transform_baseline = None;
                 self.active_guides.clear();
                 self.scene_to_json().to_json_string()
             }
@@ -166,8 +275,231 @@ impl PhiDrawEngine {
 
             "select" => {
                 if let Some(arr) = req.get("ids").and_then(|v| v.as_arr()) {
-                    self.selected_ids = arr.iter().filter_map(|x| x.as_u64()).collect();
+                    let raw: Vec<u64> = arr.iter().filter_map(|x| x.as_u64()).collect();
+                    let expand = req.get_bool("expandGroups").unwrap_or(false);
+                    if req.get_bool("exitGroupIfOutside").unwrap_or(false) {
+                        if let Some(ag) = self.active_group_id {
+                            let all_inside = !raw.is_empty()
+                                && raw.iter().all(|id| {
+                                    self.doc
+                                        .nodes
+                                        .iter()
+                                        .find(|n| n.id == *id)
+                                        .map(|n| n.group_path.contains(&ag))
+                                        .unwrap_or(false)
+                                });
+                            if !all_inside {
+                                self.active_group_id = None;
+                            }
+                        }
+                    }
+                    self.selected_ids = if expand {
+                        self.expand_ids_for_groups(&raw)
+                    } else {
+                        raw
+                    };
                     self.retain_valid_selection();
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "select_all" => {
+                self.selected_ids = self
+                    .doc
+                    .nodes
+                    .iter()
+                    .filter(|n| n.visible && !n.locked && self.node_in_active_scope(n))
+                    .map(|n| n.id)
+                    .collect();
+                self.scene_to_json().to_json_string()
+            }
+
+            "group_selected" => {
+                let depth = self.active_group_depth();
+                let unlocked_sel: Vec<u64> = self
+                    .doc
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        self.selected_ids.contains(&n.id)
+                            && !n.locked
+                            && self.node_in_active_scope(n)
+                    })
+                    .map(|n| n.id)
+                    .collect();
+
+                // Only group if at least 2 nodes and not already all inside the same single group at `depth`
+                let already_single_group = unlocked_sel.len() >= 2 && {
+                    let first_g = self
+                        .doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == unlocked_sel[0])
+                        .and_then(|n| n.group_path.get(depth).copied());
+                    match first_g {
+                        Some(gid) => unlocked_sel.iter().all(|id| {
+                            self.doc
+                                .nodes
+                                .iter()
+                                .find(|n| n.id == *id)
+                                .and_then(|n| n.group_path.get(depth).copied())
+                                == Some(gid)
+                        }),
+                        None => false,
+                    }
+                };
+
+                if unlocked_sel.len() >= 2 && !already_single_group {
+                    self.push_undo();
+                    let gid = self.doc.alloc_id();
+                    let gname = req
+                        .get_str("name")
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("グループ {gid}"));
+                    self.doc.set_group_name(gid, gname);
+
+                    // Move grouped nodes to sit contiguously at the highest z-index among them
+                    let mut highest_idx = 0usize;
+                    for (idx, n) in self.doc.nodes.iter().enumerate() {
+                        if unlocked_sel.contains(&n.id) {
+                            highest_idx = idx;
+                        }
+                    }
+                    let mut extracted = Vec::new();
+                    let mut remaining = Vec::with_capacity(self.doc.nodes.len());
+                    let mut insert_at = 0usize;
+                    for (idx, mut n) in self.doc.nodes.drain(..).enumerate() {
+                        if unlocked_sel.contains(&n.id) {
+                            let pos = depth.min(n.group_path.len());
+                            n.group_path.insert(pos, gid);
+                            extracted.push(n);
+                        } else {
+                            remaining.push(n);
+                        }
+                        if idx == highest_idx {
+                            insert_at = remaining.len();
+                        }
+                    }
+                    let tail = remaining.split_off(insert_at);
+                    remaining.extend(extracted);
+                    remaining.extend(tail);
+                    self.doc.nodes = remaining;
+                    self.selected_ids = unlocked_sel;
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "ungroup_selected" => {
+                let depth = self.active_group_depth();
+                let mut target_gids: Vec<u64> = Vec::new();
+                for n in &self.doc.nodes {
+                    if self.selected_ids.contains(&n.id) && !n.locked {
+                        if let Some(&gid) = n.group_path.get(depth) {
+                            if !target_gids.contains(&gid) {
+                                target_gids.push(gid);
+                            }
+                        }
+                    }
+                }
+                if !target_gids.is_empty() {
+                    self.push_undo();
+                    let mut ungrouped_ids = Vec::new();
+                    for n in &mut self.doc.nodes {
+                        if n.group_path
+                            .get(depth)
+                            .map(|g| target_gids.contains(g))
+                            .unwrap_or(false)
+                        {
+                            n.group_path.remove(depth);
+                            ungrouped_ids.push(n.id);
+                        }
+                    }
+                    self.doc.prune_empty_or_singleton_groups();
+                    self.validate_active_group();
+                    if !ungrouped_ids.is_empty() {
+                        self.selected_ids = ungrouped_ids;
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "enter_group" => {
+                let depth = self.active_group_depth();
+                if let Some(gid) = req.get_u64("groupId") {
+                    if self.doc.nodes.iter().any(|n| n.group_path.contains(&gid)) {
+                        self.active_group_id = Some(gid);
+                        self.selected_ids.retain(|id| {
+                            self.doc
+                                .nodes
+                                .iter()
+                                .find(|n| n.id == *id)
+                                .map(|n| n.group_path.contains(&gid))
+                                .unwrap_or(false)
+                        });
+                    }
+                } else if let Some(node_id) = req.get_u64("nodeId") {
+                    let target_gid = self
+                        .doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == node_id)
+                        .and_then(|n| n.group_path.get(depth).copied());
+                    if let Some(gid) = target_gid {
+                        self.active_group_id = Some(gid);
+                        self.selected_ids = self.expand_ids_for_groups(&[node_id]);
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "exit_group" => {
+                if req.get_bool("toTop").unwrap_or(false) {
+                    self.active_group_id = None;
+                } else if let Some(ag) = self.active_group_id {
+                    let parent = self.doc.nodes.iter().find_map(|n| {
+                        let pos = n.group_path.iter().position(|&g| g == ag)?;
+                        if pos > 0 {
+                            Some(n.group_path[pos - 1])
+                        } else {
+                            None
+                        }
+                    });
+                    self.active_group_id = parent;
+                    // Select the group we just exited
+                    let members: Vec<u64> = self
+                        .doc
+                        .nodes
+                        .iter()
+                        .filter(|n| n.visible && !n.locked && n.group_path.contains(&ag))
+                        .map(|n| n.id)
+                        .collect();
+                    if !members.is_empty() {
+                        self.selected_ids = members;
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "set_group_props" => {
+                if let Some(gid) = req.get_u64("groupId") {
+                    self.push_undo();
+                    if let Some(name) = req.get_str("name") {
+                        self.doc.set_group_name(gid, name.to_string());
+                    }
+                    if let Some(vis) = req.get_bool("visible") {
+                        for n in &mut self.doc.nodes {
+                            if n.group_path.contains(&gid) {
+                                n.visible = vis;
+                            }
+                        }
+                    }
+                    if let Some(lck) = req.get_bool("locked") {
+                        for n in &mut self.doc.nodes {
+                            if n.group_path.contains(&gid) {
+                                n.locked = lck;
+                            }
+                        }
+                    }
                 }
                 self.scene_to_json().to_json_string()
             }
@@ -177,12 +509,24 @@ impl PhiDrawEngine {
                 let y = req.get_f32("y").unwrap_or(0.0);
                 let tol = req.get_f32("tolerance").unwrap_or(6.0);
                 let macros = self.macros();
+                // Prefer nodes in active group scope first, then fall back to outside nodes
                 let hit_id = self
                     .doc
                     .nodes
                     .iter()
                     .rev()
-                    .find(|n| !n.locked && hit_test_node(n, x, y, tol, &macros))
+                    .find(|n| {
+                        !n.locked
+                            && self.node_in_active_scope(n)
+                            && hit_test_node(n, x, y, tol, &macros)
+                    })
+                    .or_else(|| {
+                        self.doc
+                            .nodes
+                            .iter()
+                            .rev()
+                            .find(|n| !n.locked && hit_test_node(n, x, y, tol, &macros))
+                    })
                     .map(|n| n.id);
                 let mut res = JsonVal::obj();
                 res.insert("ok", JsonVal::Bool(true));
@@ -210,15 +554,15 @@ impl PhiDrawEngine {
                 let macros = self.macros();
                 let mut ids = Vec::new();
                 for n in &self.doc.nodes {
-                    if !n.visible || n.locked {
+                    if !n.visible || n.locked || !self.node_in_active_scope(n) {
                         continue;
                     }
                     let g = render_node_geometry(n, &macros);
-                    if box_sel.intersects(g.bbox) {
+                    if box_sel.intersects(node_world_bbox(n, &g)) {
                         ids.push(n.id);
                     }
                 }
-                self.selected_ids = ids;
+                self.selected_ids = self.expand_ids_for_groups(&ids);
                 self.scene_to_json().to_json_string()
             }
 
@@ -242,6 +586,253 @@ impl PhiDrawEngine {
                 res.to_json_string()
             }
 
+            "snap_bbox" => {
+                let min_x = req.get_f32("minX").unwrap_or(0.0);
+                let min_y = req.get_f32("minY").unwrap_or(0.0);
+                let max_x = req.get_f32("maxX").unwrap_or(0.0);
+                let max_y = req.get_f32("maxY").unwrap_or(0.0);
+                let thresh = req.get_f32("threshold").unwrap_or(8.0);
+                let lock_x = req.get_bool("lockX").unwrap_or(false);
+                let lock_y = req.get_bool("lockY").unwrap_or(false);
+                let exclude: Vec<u64> = req
+                    .get("excludeIds")
+                    .and_then(|v| v.as_arr())
+                    .map(|a| a.iter().filter_map(|i| i.as_u64()).collect())
+                    .unwrap_or_else(|| self.selected_ids.clone());
+                let macros = self.macros();
+                let (dx, dy, guides) = compute_snap_bbox(
+                    &self.doc,
+                    BBox { min_x, min_y, max_x, max_y },
+                    req.get_f32("baselineY"),
+                    &[],
+                    &exclude,
+                    thresh,
+                    lock_x,
+                    lock_y,
+                    &macros,
+                );
+                self.active_guides = guides;
+                let mut res = JsonVal::obj();
+                res.insert("ok", JsonVal::Bool(true));
+                res.insert("dx", JsonVal::Num(dx as f64));
+                res.insert("dy", JsonVal::Num(dy as f64));
+                res.insert("guides", self.guides_to_json());
+                res.to_json_string()
+            }
+
+            "move_selected_from_baseline" => {
+                let raw_dx = req.get_f32("rawDx").unwrap_or(0.0);
+                let raw_dy = req.get_f32("rawDy").unwrap_or(0.0);
+                let thresh = req.get_f32("threshold").unwrap_or(8.0);
+                let lock_x = req.get_bool("lockX").unwrap_or(false);
+                let lock_y = req.get_bool("lockY").unwrap_or(false);
+                let disable_snap = req.get_bool("disableSnap").unwrap_or(false);
+
+                if self.transform_baseline.is_none() {
+                    self.transform_baseline = Some(self.doc.clone());
+                }
+                let baseline = self.transform_baseline.clone().unwrap();
+                let macros = self.macros();
+                let sel = self.selected_ids.clone();
+
+                let unlocked_sel: Vec<&Node> = baseline
+                    .nodes
+                    .iter()
+                    .filter(|n| sel.contains(&n.id) && !n.locked)
+                    .collect();
+
+                if !unlocked_sel.is_empty() {
+                    let cand_dx = if lock_x { 0.0 } else { raw_dx };
+                    let cand_dy = if lock_y { 0.0 } else { raw_dy };
+
+                    let mut combined: Option<BBox> = None;
+                    for n in &unlocked_sel {
+                        let g = render_node_geometry(n, &macros);
+                        let wb = node_world_bbox(n, &g);
+                        combined = Some(match combined {
+                            Some(t) => t.union(wb),
+                            None => wb,
+                        });
+                    }
+
+                    let mut moving_baseline_y = None;
+                    let mut moving_endpoints: Vec<(f32, f32)> = Vec::new();
+                    if unlocked_sel.len() == 1 {
+                        let n = unlocked_sel[0];
+                        if n.rotation_deg.abs() < 1e-3 {
+                            match &n.kind {
+                                NodeKind::RichText { y, .. } => {
+                                    let g = render_node_geometry(n, &macros);
+                                    if let Some(ref tl) = g.text_layout {
+                                        moving_baseline_y =
+                                            Some(*y + tl.first_baseline_y + cand_dy);
+                                    }
+                                }
+                                NodeKind::Line { x1, y1, x2, y2 }
+                                | NodeKind::Spring { x1, y1, x2, y2, .. }
+                                | NodeKind::Wave { x1, y1, x2, y2, .. } => {
+                                    moving_endpoints.push((*x1 + cand_dx, *y1 + cand_dy));
+                                    moving_endpoints.push((*x2 + cand_dx, *y2 + cand_dy));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    let (snap_dx, snap_dy, guides) = if disable_snap {
+                        (0.0, 0.0, Vec::new())
+                    } else if let Some(base_bb) = combined {
+                        let cand_bb = base_bb.translated(cand_dx, cand_dy);
+                        compute_snap_bbox(
+                            &baseline,
+                            cand_bb,
+                            moving_baseline_y,
+                            &moving_endpoints,
+                            &sel,
+                            thresh,
+                            lock_x,
+                            lock_y,
+                            &macros,
+                        )
+                    } else {
+                        (0.0, 0.0, Vec::new())
+                    };
+
+                    let final_dx = cand_dx + snap_dx;
+                    let final_dy = cand_dy + snap_dy;
+                    self.active_guides = guides;
+
+                    self.doc = baseline;
+                    for node in &mut self.doc.nodes {
+                        if sel.contains(&node.id) && !node.locked {
+                            node.kind.translate(final_dx, final_dy);
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "scale_selected_from_baseline" => {
+                let orig_min_x = req.get_f32("origMinX").unwrap_or(0.0);
+                let orig_min_y = req.get_f32("origMinY").unwrap_or(0.0);
+                let orig_max_x = req.get_f32("origMaxX").unwrap_or(10.0);
+                let orig_max_y = req.get_f32("origMaxY").unwrap_or(10.0);
+                let nx = req.get_f32("x").unwrap_or(0.0);
+                let ny = req.get_f32("y").unwrap_or(0.0);
+                let nw = req.get_f32("w").unwrap_or(10.0).max(2.0);
+                let nh = req.get_f32("h").unwrap_or(10.0).max(2.0);
+
+                if self.transform_baseline.is_none() {
+                    self.transform_baseline = Some(self.doc.clone());
+                }
+                let baseline = self.transform_baseline.clone().unwrap();
+                let macros = self.macros();
+                let sel = self.selected_ids.clone();
+                let unlocked_ids: Vec<u64> = baseline
+                    .nodes
+                    .iter()
+                    .filter(|n| sel.contains(&n.id) && !n.locked)
+                    .map(|n| n.id)
+                    .collect();
+
+                if !unlocked_ids.is_empty() {
+                    self.doc = baseline;
+                    if unlocked_ids.len() == 1 {
+                        let target_id = unlocked_ids[0];
+                        if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                            let old_b = render_node_geometry(node, &macros).bbox;
+                            if node.rotation_deg.abs() > 1e-3 {
+                                // Keep opposite corner pinned in world space when resizing in local space
+                                let (ocx, ocy) = old_b.center();
+                                let ncx_local = nx + nw * 0.5;
+                                let ncy_local = ny + nh * 0.5;
+                                let ldx = ncx_local - ocx;
+                                let ldy = ncy_local - ocy;
+                                let rad = node.rotation_deg * PI / 180.0;
+                                let wdx = ldx * rad.cos() - ldy * rad.sin();
+                                let wdy = ldx * rad.sin() + ldy * rad.cos();
+                                resize_node_to_bbox(
+                                    node,
+                                    nx + (wdx - ldx),
+                                    ny + (wdy - ldy),
+                                    nw,
+                                    nh,
+                                    &macros,
+                                );
+                            } else {
+                                resize_node_to_bbox(node, nx, ny, nw, nh, &macros);
+                            }
+                        }
+                    } else {
+                        let orig_bb = BBox {
+                            min_x: orig_min_x,
+                            min_y: orig_min_y,
+                            max_x: orig_max_x,
+                            max_y: orig_max_y,
+                        };
+                        let new_bb = BBox {
+                            min_x: nx,
+                            min_y: ny,
+                            max_x: nx + nw,
+                            max_y: ny + nh,
+                        };
+                        for node in &mut self.doc.nodes {
+                            if unlocked_ids.contains(&node.id) {
+                                scale_node_in_group_bbox(node, orig_bb, new_bb, &macros);
+                            }
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "rotate_selected_from_baseline" => {
+                let delta_deg = req.get_f32("deltaDeg").unwrap_or(0.0);
+                let cx = req.get_f32("cx").unwrap_or(0.0);
+                let cy = req.get_f32("cy").unwrap_or(0.0);
+
+                if self.transform_baseline.is_none() {
+                    self.transform_baseline = Some(self.doc.clone());
+                }
+                let baseline = self.transform_baseline.clone().unwrap();
+                let macros = self.macros();
+                let sel = self.selected_ids.clone();
+                let unlocked_ids: Vec<u64> = baseline
+                    .nodes
+                    .iter()
+                    .filter(|n| sel.contains(&n.id) && !n.locked)
+                    .map(|n| n.id)
+                    .collect();
+
+                if !unlocked_ids.is_empty() {
+                    self.doc = baseline;
+                    if unlocked_ids.len() == 1 {
+                        let target_id = unlocked_ids[0];
+                        if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == target_id) {
+                            let is_two_point = matches!(
+                                node.kind,
+                                NodeKind::Line { .. }
+                                    | NodeKind::Spring { .. }
+                                    | NodeKind::Wave { .. }
+                            );
+                            if is_two_point && node.rotation_deg.abs() < 1e-3 {
+                                rotate_node_around(node, cx, cy, delta_deg, &macros);
+                            } else {
+                                node.rotation_deg =
+                                    normalize_angle_deg(node.rotation_deg + delta_deg);
+                            }
+                        }
+                    } else {
+                        for node in &mut self.doc.nodes {
+                            if unlocked_ids.contains(&node.id) {
+                                rotate_node_around(node, cx, cy, delta_deg, &macros);
+                            }
+                        }
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
             "add_node" => {
                 if req.get_bool("recordUndo").unwrap_or(true) {
                     self.push_undo();
@@ -252,6 +843,9 @@ impl PhiDrawEngine {
                         node.id = id;
                         if node.name.is_empty() || node.name == "Object" {
                             node.name = format!("{} {}", capitalize(node.kind.type_name()), id);
+                        }
+                        if node.group_path.is_empty() && self.active_group_id.is_some() {
+                            node.group_path = self.active_group_prefix();
                         }
                         self.doc.nodes.push(node);
                         if req.get_bool("select").unwrap_or(true) {
@@ -331,6 +925,8 @@ impl PhiDrawEngine {
                     self.push_undo();
                     let sel = self.selected_ids.clone();
                     self.doc.nodes.retain(|n| !sel.contains(&n.id) || n.locked);
+                    self.doc.prune_empty_or_singleton_groups();
+                    self.validate_active_group();
                     self.selected_ids.clear();
                 }
                 self.scene_to_json().to_json_string()
@@ -338,9 +934,13 @@ impl PhiDrawEngine {
 
             "duplicate_selected" => {
                 if !self.selected_ids.is_empty() {
+                    let offset_x = req.get_f32("offsetX").unwrap_or(18.0);
+                    let offset_y = req.get_f32("offsetY").unwrap_or(18.0);
+                    let begin_transform = req.get_bool("beginTransform").unwrap_or(false);
+                    let depth = self.active_group_depth();
+
                     self.push_undo();
                     let sel = self.selected_ids.clone();
-                    let mut new_ids = Vec::new();
                     let clones: Vec<Node> = self
                         .doc
                         .nodes
@@ -348,42 +948,148 @@ impl PhiDrawEngine {
                         .filter(|n| sel.contains(&n.id))
                         .cloned()
                         .collect();
+
+                    let mut gid_remap: BTreeMap<u64, u64> = BTreeMap::new();
+                    let mut new_ids = Vec::new();
                     for mut c in clones {
                         let nid = self.doc.alloc_id();
                         c.id = nid;
                         c.name = format!("{} copy", c.name);
                         c.locked = false;
-                        c.kind.translate(18.0, 18.0);
+                        // Remap group IDs at or below active editing depth so duplicates form independent groups
+                        for idx in depth..c.group_path.len() {
+                            let old_g = c.group_path[idx];
+                            let new_g = if let Some(&mapped) = gid_remap.get(&old_g) {
+                                mapped
+                            } else {
+                                let fresh = self.doc.alloc_id();
+                                if let Some(orig_name) =
+                                    self.doc.get_group_name(old_g).map(|s| s.to_string())
+                                {
+                                    self.doc.set_group_name(fresh, format!("{orig_name} copy"));
+                                }
+                                gid_remap.insert(old_g, fresh);
+                                fresh
+                            };
+                            c.group_path[idx] = new_g;
+                        }
+                        if offset_x.abs() > 1e-4 || offset_y.abs() > 1e-4 {
+                            c.kind.translate(offset_x, offset_y);
+                        }
                         self.doc.nodes.push(c);
                         new_ids.push(nid);
                     }
                     self.selected_ids = new_ids;
+                    if begin_transform {
+                        self.transform_baseline = Some(self.doc.clone());
+                    }
+                }
+                self.scene_to_json().to_json_string()
+            }
+
+            "paste_nodes" => {
+                let offset_x = req.get_f32("offsetX").unwrap_or(20.0);
+                let offset_y = req.get_f32("offsetY").unwrap_or(20.0);
+                if let Some(arr) = req.get("nodes").and_then(|v| v.as_arr()) {
+                    let parsed: Vec<Node> = arr
+                        .iter()
+                        .filter_map(deserialize_node_from_roundtrip)
+                        .collect();
+                    if !parsed.is_empty() {
+                        self.push_undo();
+                        let prefix = self.active_group_prefix();
+                        let mut gid_remap: BTreeMap<u64, u64> = BTreeMap::new();
+                        let mut pasted_ids = Vec::new();
+                        for mut n in parsed {
+                            let nid = self.doc.alloc_id();
+                            n.id = nid;
+                            n.locked = false;
+                            let mut remapped_path = prefix.clone();
+                            for old_g in n.group_path {
+                                let new_g = if let Some(&mapped) = gid_remap.get(&old_g) {
+                                    mapped
+                                } else {
+                                    let fresh = self.doc.alloc_id();
+                                    let orig_name = self
+                                        .doc
+                                        .get_group_name(old_g)
+                                        .map(|s| format!("{s} copy"))
+                                        .unwrap_or_else(|| format!("グループ {fresh}"));
+                                    self.doc.set_group_name(fresh, orig_name);
+                                    gid_remap.insert(old_g, fresh);
+                                    fresh
+                                };
+                                remapped_path.push(new_g);
+                            }
+                            n.group_path = remapped_path;
+                            n.kind.translate(offset_x, offset_y);
+                            self.doc.nodes.push(n);
+                            pasted_ids.push(nid);
+                        }
+                        self.doc.prune_empty_or_singleton_groups();
+                        self.selected_ids = pasted_ids;
+                    }
                 }
                 self.scene_to_json().to_json_string()
             }
 
             "reorder_selected" => {
                 let dir = req.get_str("dir").unwrap_or("front");
-                if let Some(&id) = self.selected_ids.first() {
-                    if let Some(pos) = self.doc.nodes.iter().position(|n| n.id == id) {
-                        self.push_undo();
-                        match dir {
-                            "front" => {
-                                let n = self.doc.nodes.remove(pos);
-                                self.doc.nodes.push(n);
+                let sel: Vec<u64> = self
+                    .doc
+                    .nodes
+                    .iter()
+                    .filter(|n| self.selected_ids.contains(&n.id))
+                    .map(|n| n.id)
+                    .collect();
+                if !sel.is_empty() {
+                    self.push_undo();
+                    match dir {
+                        "front" => {
+                            let mut moved = Vec::new();
+                            let mut rest = Vec::new();
+                            for n in self.doc.nodes.drain(..) {
+                                if sel.contains(&n.id) {
+                                    moved.push(n);
+                                } else {
+                                    rest.push(n);
+                                }
                             }
-                            "back" => {
-                                let n = self.doc.nodes.remove(pos);
-                                self.doc.nodes.insert(0, n);
-                            }
-                            "forward" if pos + 1 < self.doc.nodes.len() => {
-                                self.doc.nodes.swap(pos, pos + 1);
-                            }
-                            "backward" if pos > 0 => {
-                                self.doc.nodes.swap(pos, pos - 1);
-                            }
-                            _ => {}
+                            rest.extend(moved);
+                            self.doc.nodes = rest;
                         }
+                        "back" => {
+                            let mut moved = Vec::new();
+                            let mut rest = Vec::new();
+                            for n in self.doc.nodes.drain(..) {
+                                if sel.contains(&n.id) {
+                                    moved.push(n);
+                                } else {
+                                    rest.push(n);
+                                }
+                            }
+                            moved.extend(rest);
+                            self.doc.nodes = moved;
+                        }
+                        "forward" => {
+                            for i in (0..self.doc.nodes.len().saturating_sub(1)).rev() {
+                                if sel.contains(&self.doc.nodes[i].id)
+                                    && !sel.contains(&self.doc.nodes[i + 1].id)
+                                {
+                                    self.doc.nodes.swap(i, i + 1);
+                                }
+                            }
+                        }
+                        "backward" => {
+                            for i in 1..self.doc.nodes.len() {
+                                if sel.contains(&self.doc.nodes[i].id)
+                                    && !sel.contains(&self.doc.nodes[i - 1].id)
+                                {
+                                    self.doc.nodes.swap(i, i - 1);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 self.scene_to_json().to_json_string()
@@ -392,33 +1098,65 @@ impl PhiDrawEngine {
             "align_selected" => {
                 let mode = req.get_str("mode").unwrap_or("left");
                 if self.selected_ids.len() >= 2 {
-                    self.push_undo();
+                    let depth = self.active_group_depth();
                     let macros = self.macros();
-                    let mut boxes: Vec<(u64, BBox)> = Vec::new();
-                    let mut total: Option<BBox> = None;
+
+                    // Group selected unlocked nodes by their top-level selection unit
+                    // (a shared group at `depth`, or an individual node) so groups move rigidly!
+                    let mut unit_order: Vec<u64> = Vec::new();
+                    let mut unit_members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+                    let mut unit_bboxes: BTreeMap<u64, BBox> = BTreeMap::new();
+
                     for n in &self.doc.nodes {
-                        if self.selected_ids.contains(&n.id) && !n.locked {
-                            let b = render_node_geometry(n, &macros).bbox;
-                            total = Some(match total {
-                                Some(t) => t.union(b),
-                                None => b,
-                            });
-                            boxes.push((n.id, b));
+                        if !self.selected_ids.contains(&n.id) || n.locked {
+                            continue;
                         }
+                        let g = render_node_geometry(n, &macros);
+                        let wb = node_world_bbox(n, &g);
+                        // Encode unit key: group IDs and node IDs share the same unique alloc_id() space!
+                        let unit_key = n.group_path.get(depth).copied().unwrap_or(n.id);
+                        if !unit_members.contains_key(&unit_key) {
+                            unit_order.push(unit_key);
+                        }
+                        unit_members.entry(unit_key).or_default().push(n.id);
+                        unit_bboxes
+                            .entry(unit_key)
+                            .and_modify(|b| *b = b.union(wb))
+                            .or_insert(wb);
                     }
-                    if let Some(tb) = total {
-                        for (id, b) in boxes {
-                            let (dx, dy) = match mode {
-                                "left" => (tb.min_x - b.min_x, 0.0),
-                                "center_x" => (tb.center().0 - b.center().0, 0.0),
-                                "right" => (tb.max_x - b.max_x, 0.0),
-                                "top" => (0.0, tb.min_y - b.min_y),
-                                "center_y" => (0.0, tb.center().1 - b.center().1),
-                                "bottom" => (0.0, tb.max_y - b.max_y),
-                                _ => (0.0, 0.0),
-                            };
-                            if let Some(node) = self.doc.nodes.iter_mut().find(|n| n.id == id) {
-                                node.kind.translate(dx, dy);
+
+                    // If all selected nodes belong to a single group unit, align individual nodes inside it
+                    // only if user is inside that group; otherwise if >= 2 units, align the units rigidly.
+                    if unit_order.len() >= 2 {
+                        self.push_undo();
+                        let mut total: Option<BBox> = None;
+                        for &key in &unit_order {
+                            if let Some(&b) = unit_bboxes.get(&key) {
+                                total = Some(match total {
+                                    Some(t) => t.union(b),
+                                    None => b,
+                                });
+                            }
+                        }
+                        if let Some(tb) = total {
+                            for key in unit_order {
+                                let b = unit_bboxes[&key];
+                                let (dx, dy) = match mode {
+                                    "left" => (tb.min_x - b.min_x, 0.0),
+                                    "center_x" => (tb.center().0 - b.center().0, 0.0),
+                                    "right" => (tb.max_x - b.max_x, 0.0),
+                                    "top" => (0.0, tb.min_y - b.min_y),
+                                    "center_y" => (0.0, tb.center().1 - b.center().1),
+                                    "bottom" => (0.0, tb.max_y - b.max_y),
+                                    _ => (0.0, 0.0),
+                                };
+                                if let Some(ids) = unit_members.get(&key) {
+                                    for node in &mut self.doc.nodes {
+                                        if ids.contains(&node.id) {
+                                            node.kind.translate(dx, dy);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -464,12 +1202,15 @@ impl PhiDrawEngine {
                                 id: nid,
                                 name: format!("Boolean {nid}"),
                                 layer: a.layer.clone(),
+                                group_path: self.active_group_prefix(),
                                 visible: true,
                                 locked: false,
                                 rotation_deg: 0.0,
                                 style: a.style.clone(),
                                 kind: combined_kind,
                             });
+                            self.doc.prune_empty_or_singleton_groups();
+                            self.validate_active_group();
                             self.selected_ids = vec![nid];
                         }
                     }
@@ -477,9 +1218,38 @@ impl PhiDrawEngine {
                 self.scene_to_json().to_json_string()
             }
 
+            "fit_canvas_to_content" => {
+                let margin = req.get_f32("marginPx").unwrap_or(12.0).clamp(0.0, 200.0);
+                let selected_only = req.get_bool("selectedOnly").unwrap_or(false);
+                let macros = self.macros();
+                let sel_slice = if selected_only && !self.selected_ids.is_empty() {
+                    Some(self.selected_ids.as_slice())
+                } else {
+                    None
+                };
+                if let Some(cb) =
+                    compute_content_bbox(&self.doc, sel_slice, &macros, self.opt_fonts())
+                {
+                    self.push_undo();
+                    let dx = -cb.min_x + margin;
+                    let dy = -cb.min_y + margin;
+                    for node in &mut self.doc.nodes {
+                        node.kind.translate(dx, dy);
+                    }
+                    self.doc.width = (cb.width() + margin * 2.0).clamp(40.0, 8000.0);
+                    self.doc.height = (cb.height() + margin * 2.0).clamp(40.0, 8000.0);
+                }
+                self.scene_to_json().to_json_string()
+            }
+
             "export_svg" => {
-                let include_meta = req.get_bool("includeMetadata").unwrap_or(true);
-                let svg = export_svg(&self.doc, include_meta);
+                let opts = SvgExportOptions {
+                    include_metadata: req.get_bool("includeMetadata").unwrap_or(true),
+                    outline_text: req.get_bool("outlineText").unwrap_or(false),
+                    crop_margin_px: req.get_f32("cropMarginPx"),
+                    physical_mm: req.get_bool("physicalMm").unwrap_or(false),
+                };
+                let svg = export_svg_with_options(&self.doc, self.opt_fonts(), &opts);
                 let mut res = JsonVal::obj();
                 res.insert("ok", JsonVal::Bool(true));
                 res.insert("svg", JsonVal::Str(svg));
@@ -487,7 +1257,11 @@ impl PhiDrawEngine {
             }
 
             "export_pdf" => {
-                let pdf_bytes = crate::pdf::export_vector_pdf(&self.doc);
+                let opts = PdfExportOptions {
+                    crop_margin_px: req.get_f32("cropMarginPx"),
+                    pt_per_px: req.get_f32("ptPerPx").unwrap_or(0.75),
+                };
+                let pdf_bytes = export_vector_pdf_with_options(&self.doc, self.opt_fonts(), &opts);
                 let b64 = crate::pdf::encode_base64(&pdf_bytes);
                 let mut res = JsonVal::obj();
                 res.insert("ok", JsonVal::Bool(true));
@@ -500,6 +1274,7 @@ impl PhiDrawEngine {
                 let cx = req.get_f32("cx").unwrap_or(self.doc.width * 0.5);
                 let cy = req.get_f32("cy").unwrap_or(self.doc.height * 0.5);
                 self.push_undo();
+                self.active_group_id = None;
                 let new_ids = crate::presets::insert_component(&mut self.doc, preset, cx, cy);
                 if !new_ids.is_empty() {
                     self.selected_ids = new_ids;
@@ -514,6 +1289,8 @@ impl PhiDrawEngine {
                         self.push_undo();
                         self.doc = new_doc;
                         self.selected_ids.clear();
+                        self.active_group_id = None;
+                        self.transform_baseline = None;
                         self.active_guides.clear();
                         self.scene_to_json().to_json_string()
                     }
@@ -530,7 +1307,7 @@ impl PhiDrawEngine {
                 let src = req.get_str("source").unwrap_or("");
                 let fs = req.get_f32("fontSize").unwrap_or(18.0);
                 let macros = self.macros();
-                let tl = layout_rich_text(src, fs, &macros);
+                let tl = layout_rich_text_with_fonts(src, fs, &macros, self.opt_fonts());
                 let mut res = JsonVal::obj();
                 res.insert("ok", JsonVal::Bool(true));
                 res.insert("layout", rich_text_layout_to_json(&tl));
@@ -579,6 +1356,18 @@ impl PhiDrawEngine {
                     .collect(),
             ),
         );
+        root.insert(
+            "activeGroupId",
+            match self.active_group_id {
+                Some(gid) => JsonVal::Num(gid as f64),
+                None => JsonVal::Null,
+            },
+        );
+        let mut gn_obj = JsonVal::obj();
+        for (gid, name) in &self.doc.group_names {
+            gn_obj.insert(&gid.to_string(), JsonVal::Str(name.clone()));
+        }
+        root.insert("groupNames", gn_obj);
         root.insert("guides", self.guides_to_json());
 
         let mut doc_o = JsonVal::obj();
@@ -592,9 +1381,10 @@ impl PhiDrawEngine {
         root.insert("doc", doc_o);
 
         let mut nodes_arr = Vec::with_capacity(self.doc.nodes.len());
+        let fonts_opt = self.opt_fonts();
         for node in &self.doc.nodes {
             let mut no = serialize_node_for_roundtrip(node);
-            let geom = render_node_geometry(node, &macros);
+            let geom = render_node_geometry_with_fonts(node, &macros, fonts_opt);
 
             let mut ro = JsonVal::obj();
             ro.insert("closed", JsonVal::Bool(geom.closed));
@@ -626,6 +1416,14 @@ impl PhiDrawEngine {
             bbo.insert("maxX", JsonVal::Num(geom.bbox.max_x as f64));
             bbo.insert("maxY", JsonVal::Num(geom.bbox.max_y as f64));
             ro.insert("bbox", bbo);
+
+            let wb = geom.bbox.rotated_aabb(node.rotation_deg);
+            let mut wbbo = JsonVal::obj();
+            wbbo.insert("minX", JsonVal::Num(wb.min_x as f64));
+            wbbo.insert("minY", JsonVal::Num(wb.min_y as f64));
+            wbbo.insert("maxX", JsonVal::Num(wb.max_x as f64));
+            wbbo.insert("maxY", JsonVal::Num(wb.max_y as f64));
+            ro.insert("worldBbox", wbbo);
 
             if let Some(tl) = geom.text_layout {
                 ro.insert("textLayout", rich_text_layout_to_json(&tl));
@@ -999,6 +1797,7 @@ fn push_node(doc: &mut Document, name: &str, style: ShapeStyle, kind: NodeKind) 
         id,
         name: name.to_string(),
         layer: "Layer 1".to_string(),
+        group_path: Vec::new(),
         visible: true,
         locked: false,
         rotation_deg: 0.0,
@@ -1289,6 +2088,161 @@ fn resize_node_to_bbox(
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+fn normalize_angle_deg(deg: f32) -> f32 {
+    let mut a = deg % 360.0;
+    if a > 180.0 {
+        a -= 360.0;
+    } else if a <= -180.0 {
+        a += 360.0;
+    }
+    if a.abs() < 1e-3 {
+        0.0
+    } else {
+        a
+    }
+}
+
+fn rotate_pt(px: f32, py: f32, cx: f32, cy: f32, rad: f32) -> (f32, f32) {
+    let c = rad.cos();
+    let s = rad.sin();
+    let dx = px - cx;
+    let dy = py - cy;
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+fn rotate_node_around(node: &mut Node, cx: f32, cy: f32, delta_deg: f32, macros: &MacroTable) {
+    let rad = delta_deg * PI / 180.0;
+    if node.rotation_deg.abs() < 1e-3 {
+        match &mut node.kind {
+            NodeKind::Line { x1, y1, x2, y2 }
+            | NodeKind::Spring { x1, y1, x2, y2, .. }
+            | NodeKind::Wave { x1, y1, x2, y2, .. } => {
+                let (nx1, ny1) = rotate_pt(*x1, *y1, cx, cy, rad);
+                let (nx2, ny2) = rotate_pt(*x2, *y2, cx, cy, rad);
+                *x1 = nx1;
+                *y1 = ny1;
+                *x2 = nx2;
+                *y2 = ny2;
+                return;
+            }
+            NodeKind::Path { points, .. } => {
+                for p in points {
+                    let (ax, ay) = rotate_pt(p.x, p.y, cx, cy, rad);
+                    let (ix, iy) = rotate_pt(p.in_x, p.in_y, cx, cy, rad);
+                    let (ox, oy) = rotate_pt(p.out_x, p.out_y, cx, cy, rad);
+                    p.x = ax;
+                    p.y = ay;
+                    p.in_x = ix;
+                    p.in_y = iy;
+                    p.out_x = ox;
+                    p.out_y = oy;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let geom = render_node_geometry(node, macros);
+    let (ncx, ncy) = geom.bbox.center();
+    let (rcx, rcy) = rotate_pt(ncx, ncy, cx, cy, rad);
+    node.kind.translate(rcx - ncx, rcy - ncy);
+    node.rotation_deg = normalize_angle_deg(node.rotation_deg + delta_deg);
+}
+
+fn scale_node_in_group_bbox(node: &mut Node, orig_bb: BBox, new_bb: BBox, macros: &MacroTable) {
+    let ow = orig_bb.width().max(1.0);
+    let oh = orig_bb.height().max(1.0);
+    let nw = new_bb.width().max(2.0);
+    let nh = new_bb.height().max(2.0);
+    let sx = nw / ow;
+    let sy = nh / oh;
+    let s_avg = (sx + sy) * 0.5;
+    let map_pt = |px: f32, py: f32| -> (f32, f32) {
+        (
+            new_bb.min_x + ((px - orig_bb.min_x) / ow) * nw,
+            new_bb.min_y + ((py - orig_bb.min_y) / oh) * nh,
+        )
+    };
+
+    let old_b = render_node_geometry(node, macros).bbox;
+    match &mut node.kind {
+        NodeKind::Rect { x, y, w, h, rx } => {
+            if node.rotation_deg.abs() > 1e-3 {
+                let ocx = *x + *w * 0.5;
+                let ocy = *y + *h * 0.5;
+                let (ncx, ncy) = map_pt(ocx, ocy);
+                *w = (*w * s_avg).max(2.0);
+                *h = (*h * s_avg).max(2.0);
+                *rx = (*rx * s_avg).max(0.0);
+                *x = ncx - *w * 0.5;
+                *y = ncy - *h * 0.5;
+            } else {
+                let (nx, ny) = map_pt(*x, *y);
+                *x = nx;
+                *y = ny;
+                *w = (*w * sx).max(2.0);
+                *h = (*h * sy).max(2.0);
+                *rx = (*rx * sx.min(sy)).max(0.0);
+            }
+        }
+        NodeKind::Ellipse { cx, cy, rx, ry } => {
+            let (ncx, ncy) = map_pt(*cx, *cy);
+            *cx = ncx;
+            *cy = ncy;
+            if node.rotation_deg.abs() > 1e-3 {
+                *rx = (*rx * s_avg).max(1.0);
+                *ry = (*ry * s_avg).max(1.0);
+            } else {
+                *rx = (*rx * sx).max(1.0);
+                *ry = (*ry * sy).max(1.0);
+            }
+        }
+        NodeKind::Arc { cx, cy, r, .. } => {
+            let (ncx, ncy) = map_pt(*cx, *cy);
+            *cx = ncx;
+            *cy = ncy;
+            *r = (*r * s_avg).max(1.0);
+        }
+        NodeKind::Line { x1, y1, x2, y2 }
+        | NodeKind::Spring { x1, y1, x2, y2, .. }
+        | NodeKind::Wave { x1, y1, x2, y2, .. } => {
+            let (nx1, ny1) = map_pt(*x1, *y1);
+            let (nx2, ny2) = map_pt(*x2, *y2);
+            *x1 = nx1;
+            *y1 = ny1;
+            *x2 = nx2;
+            *y2 = ny2;
+        }
+        NodeKind::Path { points, .. } => {
+            for p in points {
+                let (ax, ay) = map_pt(p.x, p.y);
+                let (ix, iy) = map_pt(p.in_x, p.in_y);
+                let (ox, oy) = map_pt(p.out_x, p.out_y);
+                p.x = ax;
+                p.y = ay;
+                p.in_x = ix;
+                p.in_y = iy;
+                p.out_x = ox;
+                p.out_y = oy;
+            }
+        }
+        NodeKind::RichText {
+            x, y, font_size, ..
+        } => {
+            let (ocx, ocy) = old_b.center();
+            let (ncx, ncy) = map_pt(ocx, ocy);
+            let new_fs = (*font_size * s_avg).clamp(8.0, 160.0);
+            let scale_actual = new_fs / (*font_size).max(1.0);
+            let new_w = old_b.width() * scale_actual;
+            let new_h = old_b.height() * scale_actual;
+            *x = ncx - new_w * 0.5;
+            *y = ncy - new_h * 0.5;
+            *font_size = new_fs;
         }
     }
 }

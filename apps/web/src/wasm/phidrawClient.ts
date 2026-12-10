@@ -8,6 +8,13 @@ interface WasmExports {
   phidraw_session_free(session: number): void;
   phidraw_dispatch(session: number, reqPtr: number, reqLen: number): number;
   phidraw_response_ptr(session: number): number;
+  phidraw_load_font?(
+    session: number,
+    slotPtr: number,
+    slotLen: number,
+    dataPtr: number,
+    dataLen: number
+  ): number;
 }
 
 const encoder = new TextEncoder();
@@ -41,6 +48,55 @@ export class PhiDrawWasmClient {
     return new PhiDrawWasmClient(instance.exports as unknown as WasmExports);
   }
 
+  loadFont(slot: string, bytes: Uint8Array): boolean {
+    if (!this.exports.phidraw_load_font || bytes.byteLength === 0) return false;
+    const slotBytes = encoder.encode(slot);
+    const slotPtr = this.exports.phidraw_alloc(slotBytes.byteLength);
+    const dataPtr = this.exports.phidraw_alloc(bytes.byteLength);
+    try {
+      new Uint8Array(this.exports.memory.buffer, slotPtr, slotBytes.byteLength).set(slotBytes);
+      new Uint8Array(this.exports.memory.buffer, dataPtr, bytes.byteLength).set(bytes);
+      return (
+        this.exports.phidraw_load_font(
+          this.sessionPtr,
+          slotPtr,
+          slotBytes.byteLength,
+          dataPtr,
+          bytes.byteLength
+        ) === 1
+      );
+    } finally {
+      this.exports.phidraw_dealloc(slotPtr, slotBytes.byteLength);
+      this.exports.phidraw_dealloc(dataPtr, bytes.byteLength);
+    }
+  }
+
+  async loadBundledFonts(): Promise<number> {
+    const entries: [string, string][] = [
+      ["math", "/fonts/latinmodern-math.otf"],
+      ["roman_regular", "/fonts/lmroman10-regular.otf"],
+      ["roman_italic", "/fonts/lmroman10-italic.otf"],
+      ["roman_bold", "/fonts/lmroman10-bold.otf"],
+      ["roman_bold_italic", "/fonts/lmroman10-bolditalic.otf"],
+    ];
+    let loaded = 0;
+    await Promise.all(
+      entries.map(async ([slot, url]) => {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) return;
+          const buf = await res.arrayBuffer();
+          if (this.loadFont(slot, new Uint8Array(buf))) {
+            loaded += 1;
+          }
+        } catch {
+          // Ignore missing optional fonts
+        }
+      })
+    );
+    return loaded;
+  }
+
   dispatch<T = SceneState>(payload: Record<string, unknown>): T {
     const jsonBytes = encoder.encode(JSON.stringify(payload));
     const reqLen = jsonBytes.byteLength;
@@ -66,8 +122,135 @@ export class PhiDrawWasmClient {
     this.dispatch<{ ok: boolean }>({ cmd: "begin_transaction" });
   }
 
+  endTransaction(): SceneState {
+    return this.dispatch<SceneState>({ cmd: "end_transaction" });
+  }
+
   clearGuides(): SceneState {
     return this.dispatch<SceneState>({ cmd: "clear_guides" });
+  }
+
+  select(
+    ids: number[],
+    opts: { expandGroups?: boolean; exitGroupIfOutside?: boolean } = {}
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "select",
+      ids,
+      ...(opts.expandGroups ? { expandGroups: true } : {}),
+      ...(opts.exitGroupIfOutside ? { exitGroupIfOutside: true } : {}),
+    });
+  }
+
+  selectAll(): SceneState {
+    return this.dispatch<SceneState>({ cmd: "select_all" });
+  }
+
+  groupSelected(name?: string): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "group_selected",
+      ...(name ? { name } : {}),
+    });
+  }
+
+  ungroupSelected(): SceneState {
+    return this.dispatch<SceneState>({ cmd: "ungroup_selected" });
+  }
+
+  enterGroup(target: { nodeId?: number; groupId?: number }): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "enter_group",
+      ...(target.nodeId !== undefined ? { nodeId: target.nodeId } : {}),
+      ...(target.groupId !== undefined ? { groupId: target.groupId } : {}),
+    });
+  }
+
+  exitGroup(toTop = false): SceneState {
+    return this.dispatch<SceneState>({ cmd: "exit_group", toTop });
+  }
+
+  setGroupProps(
+    groupId: number,
+    patch: { name?: string; visible?: boolean; locked?: boolean }
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "set_group_props",
+      groupId,
+      ...patch,
+    });
+  }
+
+  moveSelectedFromBaseline(
+    rawDx: number,
+    rawDy: number,
+    threshold = 8,
+    lockX = false,
+    lockY = false,
+    disableSnap = false
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "move_selected_from_baseline",
+      rawDx,
+      rawDy,
+      threshold,
+      lockX,
+      lockY,
+      disableSnap,
+    });
+  }
+
+  scaleSelectedFromBaseline(
+    origMinX: number,
+    origMinY: number,
+    origMaxX: number,
+    origMaxY: number,
+    x: number,
+    y: number,
+    w: number,
+    h: number
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "scale_selected_from_baseline",
+      origMinX,
+      origMinY,
+      origMaxX,
+      origMaxY,
+      x,
+      y,
+      w,
+      h,
+    });
+  }
+
+  rotateSelectedFromBaseline(deltaDeg: number, cx: number, cy: number): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "rotate_selected_from_baseline",
+      deltaDeg,
+      cx,
+      cy,
+    });
+  }
+
+  duplicateSelected(
+    offsetX = 18,
+    offsetY = 18,
+    beginTransform = false
+  ): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "duplicate_selected",
+      offsetX,
+      offsetY,
+      beginTransform,
+    });
+  }
+
+  pasteNodes(nodes: Record<string, unknown>[], offsetX = 20, offsetY = 20): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "paste_nodes",
+      nodes,
+      offsetX,
+      offsetY,
+    });
   }
 
   undo(): SceneState {
@@ -107,18 +290,52 @@ export class PhiDrawWasmClient {
     });
   }
 
-  exportSvg(includeMetadata = true): string {
-    const r = this.dispatch<{ ok: boolean; svg: string }>({
-      cmd: "export_svg",
-      includeMetadata,
+  fitCanvasToContent(marginPx = 12, selectedOnly = false): SceneState {
+    return this.dispatch<SceneState>({
+      cmd: "fit_canvas_to_content",
+      marginPx,
+      selectedOnly,
     });
+  }
+
+  exportSvg(
+    includeMetadataOrOpts:
+      | boolean
+      | {
+          includeMetadata?: boolean;
+          outlineText?: boolean;
+          cropMarginPx?: number | null;
+          physicalMm?: boolean;
+        } = true
+  ): string {
+    const opts =
+      typeof includeMetadataOrOpts === "boolean"
+        ? { includeMetadata: includeMetadataOrOpts }
+        : includeMetadataOrOpts;
+    const payload: Record<string, unknown> = {
+      cmd: "export_svg",
+      includeMetadata: opts.includeMetadata ?? true,
+      outlineText: opts.outlineText ?? false,
+      physicalMm: opts.physicalMm ?? false,
+    };
+    if (opts.cropMarginPx !== undefined && opts.cropMarginPx !== null) {
+      payload.cropMarginPx = opts.cropMarginPx;
+    }
+    const r = this.dispatch<{ ok: boolean; svg: string }>(payload);
     return r.svg;
   }
 
-  exportPdfBase64(): string {
-    const r = this.dispatch<{ ok: boolean; base64Pdf: string }>({
+  exportPdfBase64(
+    opts: { cropMarginPx?: number | null; ptPerPx?: number } = {}
+  ): string {
+    const payload: Record<string, unknown> = {
       cmd: "export_pdf",
-    });
+      ptPerPx: opts.ptPerPx ?? 0.75,
+    };
+    if (opts.cropMarginPx !== undefined && opts.cropMarginPx !== null) {
+      payload.cropMarginPx = opts.cropMarginPx;
+    }
+    const r = this.dispatch<{ ok: boolean; base64Pdf: string }>(payload);
     return r.base64Pdf;
   }
 

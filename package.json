@@ -9,6 +9,7 @@
     "build:web": "pnpm run build:wasm && pnpm --filter @phidraw/web build",
     "dev:desktop": "pnpm run build:wasm && pnpm --filter @phidraw/desktop tauri dev",
     "build:desktop": "pnpm run build:wasm && pnpm --filter @phidraw/desktop tauri build",
+    "build:mac": "pnpm run build:wasm && pnpm --filter @phidraw/desktop tauri build --bundles app",
     "test:rust": "cargo test"
   }
 }

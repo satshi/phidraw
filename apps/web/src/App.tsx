@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BBox,
   BezierPoint,
+  DisplayUnit,
+  ExportPrefs,
   SceneNode,
   SceneState,
   ShapeStyle,
@@ -8,16 +11,26 @@ import {
 } from "./types";
 import { PhiDrawWasmClient } from "./wasm/phidrawClient";
 import {
+  PX_PER_MM,
+  PX_PER_PT,
+  exportOutlinedSvgFile,
   exportPngFromSvg,
-  exportVectorPdfPrint,
+  exportPublicationPdf,
   getCurrentFileName,
   isTauriDesktop,
   loadAutosaveSvg,
+  loadDefaultPreamble,
+  loadExportPrefs,
+  loadPreferredUnit,
   openSvgFile,
+  openSvgFromNativePath,
   resetCurrentFileHandle,
   saveAutosaveSvg,
-  saveDirectPdfFile,
+  saveDefaultPreamble,
+  saveExportPrefs,
+  savePreferredUnit,
   saveSvgFile,
+  syncWindowState,
 } from "./platform/platformBridge";
 import { FloatingMathEditor } from "./components/FloatingMathEditor";
 import { InspectorPanel } from "./components/InspectorPanel";
@@ -62,8 +75,8 @@ type DragInteraction =
     }
   | {
       kind: "move";
-      lastWorldX: number;
-      lastWorldY: number;
+      startWorldX: number;
+      startWorldY: number;
       moved: boolean;
     }
   | {
@@ -75,7 +88,8 @@ type DragInteraction =
     }
   | {
       kind: "resize";
-      nodeId: number;
+      isSingle: boolean;
+      singleRotationDeg: number;
       handle: string;
       origMinX: number;
       origMinY: number;
@@ -83,9 +97,18 @@ type DragInteraction =
       origMaxY: number;
     }
   | {
+      kind: "rotate";
+      cx: number;
+      cy: number;
+      startAngleDeg: number;
+      origSingleRotDeg: number | null;
+    }
+  | {
       kind: "endpoint";
       nodeId: number;
       which: "p1" | "p2";
+      anchorX: number;
+      anchorY: number;
     }
   | {
       kind: "create";
@@ -113,6 +136,13 @@ export const App: React.FC = () => {
   const [view, setView] = useState({ panX: 48, panY: 36, zoom: 1.0 });
   const [cursorWorld, setCursorWorld] = useState({ x: 0, y: 0 });
   const [fileName, setFileName] = useState("feynman_diagram.svg");
+  const [isDirty, setIsDirty] = useState(false);
+  const [isDragHovering, setIsDragHovering] = useState(false);
+  const [displayUnit, setDisplayUnit] = useState<DisplayUnit>(() => loadPreferredUnit());
+  const [exportPrefs, setExportPrefs] = useState<ExportPrefs>(() => loadExportPrefs());
+  const [savedDefaultPreamble, setSavedDefaultPreamble] = useState<string | null>(() =>
+    loadDefaultPreamble()
+  );
   const [statusMsg, setStatusMsg] = useState("PhiDraw WASM エンジン準備完了");
 
   // Active floating RichText+LaTeX editor
@@ -129,16 +159,28 @@ export const App: React.FC = () => {
     y2: number;
   } | null>(null);
 
+  // Live rotation readout badge while dragging the canvas rotation handle
+  const [rotateBadge, setRotateBadge] = useState<{
+    x: number;
+    y: number;
+    deg: number;
+  } | null>(null);
+
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
   const dragRef = useRef<DragInteraction | null>(null);
   const spaceDownRef = useRef(false);
   const clipboardRef = useRef<SceneNode[]>([]);
+  const lastNudgeRef = useRef<{ time: number; idsKey: string }>({ time: 0, idsKey: "" });
+  const lastSavedSvgRef = useRef<string | null>(null);
 
-  // Initialize WASM engine
+  // Initialize WASM engine & load bundled Latin Modern Math/Roman OTF fonts for real metrics/outlines
   useEffect(() => {
     let mounted = true;
     PhiDrawWasmClient.create()
-      .then((c) => {
+      .then(async (c) => {
+        if (!mounted) return;
+        const loadedFonts = await c.loadBundledFonts();
         if (!mounted) return;
         const saved = loadAutosaveSvg();
         let initialScene: SceneState;
@@ -150,8 +192,13 @@ export const App: React.FC = () => {
         } else {
           initialScene = c.getScene();
         }
+        lastSavedSvgRef.current = c.exportSvg(true);
         setClient(c);
         setScene(initialScene);
+        setIsDirty(false);
+        if (loadedFonts > 0) {
+          setStatusMsg(`Latin Modern 数式フォント読込完了 (${loadedFonts}書体)`);
+        }
       })
       .catch((err) => {
         console.error(err);
@@ -162,15 +209,35 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Auto-save snapshot to localStorage when scene nodes change
+  // Auto-save snapshot to localStorage & track exact dirty state against last saved snapshot
   useEffect(() => {
     if (!client || !scene) return;
     const timer = setTimeout(() => {
       const svg = client.exportSvg(true);
       saveAutosaveSvg(svg);
-    }, 500);
+      if (lastSavedSvgRef.current !== null) {
+        setIsDirty(svg !== lastSavedSvgRef.current);
+      }
+    }, 300);
     return () => clearTimeout(timer);
   }, [client, scene]);
+
+  // Sync window title & macOS native close-guard dirty state
+  useEffect(() => {
+    syncWindowState(fileName, isDirty);
+  }, [fileName, isDirty]);
+
+  // Browser tab unload guard when unsaved changes exist
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (isDirty) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isDirty]);
 
   const clientToWorld = useCallback(
     (clientX: number, clientY: number) => {
@@ -211,6 +278,22 @@ export const App: React.FC = () => {
     [scene?.doc.width, scene?.doc.height]
   );
 
+  const zoomBy = useCallback((factor: number) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    const cx = rect ? rect.width * 0.5 : 440;
+    const cy = rect ? rect.height * 0.5 : 300;
+    setView((prev) => {
+      const nextZoom = Math.min(8.0, Math.max(0.15, prev.zoom * factor));
+      const wx = (cx - prev.panX) / prev.zoom;
+      const wy = (cy - prev.panY) / prev.zoom;
+      return {
+        zoom: nextZoom,
+        panX: cx - wx * nextZoom,
+        panY: cy - wy * nextZoom,
+      };
+    });
+  }, []);
+
   useEffect(() => {
     if (scene) {
       fitViewport(scene.doc.width, scene.doc.height);
@@ -242,30 +325,75 @@ export const App: React.FC = () => {
     [client, penDraft, defaultStyle]
   );
 
+  const loadImportedSvg = useCallback(
+    (name: string, content: string) => {
+      if (!client) return;
+      const next = client.importSvg(content);
+      if (next.ok) {
+        lastSavedSvgRef.current = client.exportSvg(true);
+        setScene(next);
+        setFileName(name);
+        setIsDirty(false);
+        setEditingTextId(null);
+        setStatusMsg(`${name} を読み込みました`);
+        fitViewport(next.doc.width, next.doc.height);
+      } else {
+        setStatusMsg(`${name} の読み込みに失敗しました`);
+      }
+    },
+    [client, fitViewport]
+  );
+
+  // Listen for macOS Tauri native Finder drag-and-drop events
+  useEffect(() => {
+    if (!client) return;
+    const onNativeDrag = (ev: Event) => {
+      const ce = ev as CustomEvent<boolean>;
+      setIsDragHovering(Boolean(ce.detail));
+    };
+    const onNativeDrop = (ev: Event) => {
+      const ce = ev as CustomEvent<string>;
+      const path = ce.detail;
+      setIsDragHovering(false);
+      if (!path) return;
+      void openSvgFromNativePath(path).then((res) => {
+        if (res) {
+          loadImportedSvg(res.name, res.content);
+        }
+      });
+    };
+    window.addEventListener("phidraw-native-drag", onNativeDrag);
+    window.addEventListener("phidraw-native-drop", onNativeDrop);
+    return () => {
+      window.removeEventListener("phidraw-native-drag", onNativeDrag);
+      window.removeEventListener("phidraw-native-drop", onNativeDrop);
+    };
+  }, [client, loadImportedSvg]);
+
   const handleOpenFile = useCallback(async () => {
     if (!client) return;
     const res = await openSvgFile();
     if (!res) return;
-    const next = client.importSvg(res.content);
-    if (next.ok) {
-      setScene(next);
-      setFileName(res.name);
-      setEditingTextId(null);
-      setStatusMsg(`${res.name} を読み込みました`);
-      fitViewport(next.doc.width, next.doc.height);
-    }
-  }, [client, fitViewport]);
+    loadImportedSvg(res.name, res.content);
+  }, [client, loadImportedSvg]);
 
   const handleSaveSvg = useCallback(
     async (includeMeta: boolean, saveAs = false) => {
       if (!client) return;
-      const svg = client.exportSvg(includeMeta);
+      const svg = client.exportSvg({
+        includeMetadata: includeMeta,
+        physicalMm: !includeMeta,
+      });
       const suggested = includeMeta
         ? fileName
         : fileName.replace(/\.svg$/i, "") + ".plain.svg";
       const savedName = await saveSvgFile(svg, { saveAs, suggestedName: suggested });
       if (savedName) {
-        if (includeMeta) setFileName(savedName);
+        if (includeMeta) {
+          setFileName(savedName);
+          lastSavedSvgRef.current = svg;
+          setIsDirty(false);
+        }
         setStatusMsg(
           includeMeta
             ? `${savedName} を保存しました（数式・部品再編集対応 SVG）`
@@ -274,6 +402,56 @@ export const App: React.FC = () => {
       }
     },
     [client, fileName]
+  );
+
+  const handleExportPdf = useCallback(async () => {
+    if (!client) return;
+    const cropMarginPx = exportPrefs.autoCrop
+      ? exportPrefs.cropMarginPt * PX_PER_PT
+      : null;
+    const roundtripSvg = client.exportSvg(true);
+    const saved = await exportPublicationPdf(roundtripSvg, cropMarginPx, () =>
+      client.exportPdfBase64({ cropMarginPx, ptPerPx: 0.75 })
+    );
+    if (saved) {
+      setStatusMsg(
+        exportPrefs.autoCrop
+          ? `${saved} を自動クロップ・アウトラインPDFとして書き出しました（LaTeX 1:1 物理サイズ）`
+          : `${saved} をアウトラインPDFとして書き出しました`
+      );
+    }
+  }, [client, exportPrefs]);
+
+  const handleExportOutlinedSvg = useCallback(async () => {
+    if (!client) return;
+    const cropMarginPx = exportPrefs.autoCrop
+      ? exportPrefs.cropMarginPt * PX_PER_PT
+      : null;
+    const roundtripSvg = client.exportSvg(true);
+    const saved = await exportOutlinedSvgFile(roundtripSvg, cropMarginPx, true, () =>
+      client.exportSvg({
+        includeMetadata: false,
+        outlineText: true,
+        cropMarginPx,
+        physicalMm: true,
+      })
+    );
+    if (saved) {
+      setStatusMsg(`${saved} をアウトラインSVG（mm物理寸法）として書き出しました`);
+    }
+  }, [client, exportPrefs]);
+
+  const handleFitCanvasToContent = useCallback(
+    (marginPx: number) => {
+      if (!client) return;
+      const next = client.fitCanvasToContent(marginPx, false);
+      setScene(next);
+      fitViewport(next.doc.width, next.doc.height);
+      setStatusMsg(
+        `図形に合わせてキャンバスを ${(next.doc.width / PX_PER_MM).toFixed(1)} × ${(next.doc.height / PX_PER_MM).toFixed(1)} mm にトリミングしました`
+      );
+    },
+    [client, fitViewport]
   );
 
   // Global keyboard shortcuts
@@ -289,32 +467,69 @@ export const App: React.FC = () => {
       if (!client || !scene) return;
 
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === "z") {
+      const lower = e.key.toLowerCase();
+      if (mod && lower === "z") {
         e.preventDefault();
         setScene(e.shiftKey ? client.redo() : client.undo());
         return;
       }
-      if (mod && e.key.toLowerCase() === "y") {
+      if (mod && lower === "y") {
         e.preventDefault();
         setScene(client.redo());
         return;
       }
-      if (mod && e.key.toLowerCase() === "s") {
+      if (mod && lower === "s") {
         e.preventDefault();
         void handleSaveSvg(true, e.shiftKey);
         return;
       }
-      if (mod && e.key.toLowerCase() === "o") {
+      if (mod && lower === "o") {
         e.preventDefault();
         void handleOpenFile();
         return;
       }
-      if (mod && e.key.toLowerCase() === "d") {
+      if (mod && lower === "a") {
         e.preventDefault();
-        setScene(client.dispatch({ cmd: "duplicate_selected" }));
+        setScene(client.selectAll());
+        setStatusMsg(
+          scene.activeGroupId !== null
+            ? "グループ内のすべてのオブジェクトを選択しました"
+            : "すべてのオブジェクトを選択しました"
+        );
         return;
       }
-      if (mod && e.key.toLowerCase() === "c") {
+      if (mod && lower === "g") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          setScene(client.ungroupSelected());
+          setStatusMsg("グループ化を解除しました");
+        } else {
+          setScene(client.groupSelected());
+          setStatusMsg("選択オブジェクトをグループ化しました");
+        }
+        return;
+      }
+      if (mod && e.key === "0") {
+        e.preventDefault();
+        fitViewport();
+        return;
+      }
+      if (mod && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        zoomBy(1.25);
+        return;
+      }
+      if (mod && e.key === "-") {
+        e.preventDefault();
+        zoomBy(0.8);
+        return;
+      }
+      if (mod && lower === "d") {
+        e.preventDefault();
+        setScene(client.duplicateSelected(18, 18, false));
+        return;
+      }
+      if (mod && lower === "c") {
         const copied = scene.nodes.filter((n) => scene.selectedIds.includes(n.id));
         if (copied.length > 0) {
           e.preventDefault();
@@ -323,37 +538,48 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === "v") {
+      if (mod && lower === "v") {
         if (clipboardRef.current.length > 0) {
           e.preventDefault();
-          client.beginTransaction();
-          const pastedIds: number[] = [];
-          let latest = scene;
-          for (const item of clipboardRef.current) {
+          const cleaned = clipboardRef.current.map((item) => {
             const clone = JSON.parse(JSON.stringify(item)) as Record<string, unknown>;
             delete clone.id;
             delete clone.render;
-            latest = client.dispatch({
-              cmd: "add_node",
-              recordUndo: false,
-              select: true,
-              node: clone,
-            });
-            if (latest.selectedIds[0]) {
-              pastedIds.push(latest.selectedIds[0]);
-            }
-          }
-          if (pastedIds.length > 0) {
-            client.dispatch({ cmd: "select", ids: pastedIds });
-            latest = client.dispatch({
+            return clone;
+          });
+          const latest = client.pasteNodes(cleaned, 20, 20);
+          setScene(latest);
+          setStatusMsg(`${latest.selectedIds.length}件のオブジェクトを貼り付けました`);
+        }
+        return;
+      }
+
+      // Arrow-key precision nudging (1px, or 10px with Shift) with Undo coalescing
+      if (
+        !mod &&
+        (e.key === "ArrowUp" ||
+          e.key === "ArrowDown" ||
+          e.key === "ArrowLeft" ||
+          e.key === "ArrowRight")
+      ) {
+        if (scene.selectedIds.length > 0) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+          const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+          const now = Date.now();
+          const idsKey = scene.selectedIds.join(",");
+          const recordUndo =
+            now - lastNudgeRef.current.time > 450 || lastNudgeRef.current.idsKey !== idsKey;
+          lastNudgeRef.current = { time: now, idsKey };
+          setScene(
+            client.dispatch({
               cmd: "translate_selected",
-              dx: 20,
-              dy: 20,
-              recordUndo: false,
-            });
-            setScene(latest);
-            setStatusMsg(`${pastedIds.length}件のオブジェクトを貼り付けました`);
-          }
+              dx,
+              dy,
+              recordUndo,
+            })
+          );
         }
         return;
       }
@@ -364,9 +590,22 @@ export const App: React.FC = () => {
           commitPenDraft(false);
           return;
         }
+        if (e.key === "Enter" && !mod) {
+          const sel = scene.nodes.filter((n) => scene.selectedIds.includes(n.id));
+          if (sel.length === 1 && sel[0].kind === "richtext") {
+            e.preventDefault();
+            setEditingTextId(sel[0].id);
+            return;
+          }
+        }
         if (e.key === "Escape") {
           setEditingTextId(null);
-          setScene(client.dispatch({ cmd: "select", ids: [] }));
+          if (scene.selectedIds.length > 0) {
+            setScene(client.select([]));
+          } else if (scene.activeGroupId !== null) {
+            setScene(client.exitGroup(false));
+            setStatusMsg("グループ編集を終了しました");
+          }
         }
         return;
       }
@@ -403,7 +642,17 @@ export const App: React.FC = () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [client, scene, tool, penDraft, commitPenDraft, handleSaveSvg, handleOpenFile]);
+  }, [
+    client,
+    scene,
+    tool,
+    penDraft,
+    commitPenDraft,
+    handleSaveSvg,
+    handleOpenFile,
+    fitViewport,
+    zoomBy,
+  ]);
 
   const handleWheel = (e: React.WheelEvent) => {
     e.preventDefault();
@@ -629,26 +878,69 @@ export const App: React.FC = () => {
     // Select or Node tool: hit test canvas objects
     const hitId = client.hitTest(rawW.x, rawW.y, 7 / view.zoom);
     if (hitId !== null) {
-      let nextSel = scene.selectedIds;
-      if (e.shiftKey) {
-        nextSel = nextSel.includes(hitId)
-          ? nextSel.filter((i) => i !== hitId)
-          : [...nextSel, hitId];
-      } else if (!nextSel.includes(hitId)) {
-        nextSel = [hitId];
+      const hitNode = scene.nodes.find((n) => n.id === hitId);
+      const isOutsideActiveGroup =
+        scene.activeGroupId !== null &&
+        hitNode !== undefined &&
+        !hitNode.groupPath.includes(scene.activeGroupId);
+
+      let latestScene = scene;
+      if (e.shiftKey && !isOutsideActiveGroup) {
+        const unitIds = getSelectionUnitIds(scene, hitId);
+        const alreadyAll = unitIds.every((id) => scene.selectedIds.includes(id));
+        const nextSel = alreadyAll
+          ? scene.selectedIds.filter((i) => !unitIds.includes(i))
+          : [...scene.selectedIds, ...unitIds.filter((i) => !scene.selectedIds.includes(i))];
+        latestScene = client.select(nextSel);
+      } else if (isOutsideActiveGroup || !scene.selectedIds.includes(hitId)) {
+        latestScene = client.select([hitId], {
+          expandGroups: true,
+          exitGroupIfOutside: true,
+        });
       }
-      const updated = client.dispatch({ cmd: "select", ids: nextSel });
-      setScene(updated);
-      client.beginTransaction();
-      dragRef.current = {
-        kind: "move",
-        lastWorldX: rawW.x,
-        lastWorldY: rawW.y,
-        moved: false,
-      };
+
+      if (e.altKey && latestScene.selectedIds.length > 0) {
+        // Option/Alt + Drag: duplicate selection in place and drag the copy
+        latestScene = client.duplicateSelected(0, 0, true);
+        setScene(latestScene);
+        setStatusMsg("オブジェクトを複製移動中...");
+        dragRef.current = {
+          kind: "move",
+          startWorldX: rawW.x,
+          startWorldY: rawW.y,
+          moved: true,
+        };
+      } else {
+        setScene(latestScene);
+        dragRef.current = {
+          kind: "move",
+          startWorldX: rawW.x,
+          startWorldY: rawW.y,
+          moved: false,
+        };
+      }
     } else {
-      if (!e.shiftKey && scene.selectedIds.length > 0) {
-        setScene(client.dispatch({ cmd: "select", ids: [] }));
+      if (!e.shiftKey) {
+        if (scene.activeGroupId !== null) {
+          const groupBbox = computeGroupBBox(scene, scene.activeGroupId);
+          const outsideGroup =
+            !groupBbox ||
+            rawW.x < groupBbox.minX - 18 / view.zoom ||
+            rawW.x > groupBbox.maxX + 18 / view.zoom ||
+            rawW.y < groupBbox.minY - 18 / view.zoom ||
+            rawW.y > groupBbox.maxY + 18 / view.zoom;
+          if (outsideGroup) {
+            const exited = client.exitGroup(true);
+            setScene(client.select([]));
+            if (exited.activeGroupId === null) {
+              setStatusMsg("グループ編集を終了しました");
+            }
+          } else if (scene.selectedIds.length > 0) {
+            setScene(client.select([]));
+          }
+        } else if (scene.selectedIds.length > 0) {
+          setScene(client.select([]));
+        }
       }
       dragRef.current = {
         kind: "marquee",
@@ -690,36 +982,55 @@ export const App: React.FC = () => {
     }
 
     if (drag.kind === "move") {
-      const snapped = client.snapPoint(
-        rawW.x,
-        rawW.y,
-        scene.selectedIds,
-        8 / view.zoom
-      );
-      const dx = snapped.x - drag.lastWorldX;
-      const dy = snapped.y - drag.lastWorldY;
-      if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
-        drag.lastWorldX = snapped.x;
-        drag.lastWorldY = snapped.y;
+      const rawDx = rawW.x - drag.startWorldX;
+      const rawDy = rawW.y - drag.startWorldY;
+      if (!drag.moved) {
+        if (Math.hypot(rawDx, rawDy) < 1.0 / view.zoom) {
+          return;
+        }
+        client.beginTransaction();
         drag.moved = true;
-        setScene(
-          client.dispatch({
-            cmd: "translate_selected",
-            dx,
-            dy,
-            recordUndo: false,
-          })
-        );
       }
+      let lockX = false;
+      let lockY = false;
+      if (e.shiftKey) {
+        if (Math.abs(rawDx) >= Math.abs(rawDy)) {
+          lockY = true;
+        } else {
+          lockX = true;
+        }
+      }
+      setScene(
+        client.moveSelectedFromBaseline(
+          rawDx,
+          rawDy,
+          8 / view.zoom,
+          lockX,
+          lockY,
+          false
+        )
+      );
       return;
     }
 
     if (drag.kind === "endpoint") {
-      const snapped = client.snapPoint(rawW.x, rawW.y, [drag.nodeId], 9 / view.zoom);
+      let ex = rawW.x;
+      let ey = rawW.y;
+      if (e.shiftKey) {
+        const dx = ex - drag.anchorX;
+        const dy = ey - drag.anchorY;
+        const dist = Math.hypot(dx, dy);
+        const step = Math.PI / 12; // 15 deg increments
+        const ang = Math.round(Math.atan2(dy, dx) / step) * step;
+        ex = drag.anchorX + dist * Math.cos(ang);
+        ey = drag.anchorY + dist * Math.sin(ang);
+      } else {
+        const snapped = client.snapPoint(rawW.x, rawW.y, [drag.nodeId], 9 / view.zoom);
+        ex = snapped.x;
+        ey = snapped.y;
+      }
       const patch =
-        drag.which === "p1"
-          ? { x1: snapped.x, y1: snapped.y }
-          : { x2: snapped.x, y2: snapped.y };
+        drag.which === "p1" ? { x1: ex, y1: ey } : { x2: ex, y2: ey };
       setScene(
         client.dispatch({
           cmd: "update_node",
@@ -732,26 +1043,90 @@ export const App: React.FC = () => {
     }
 
     if (drag.kind === "resize") {
-      const snapped = client.snapPoint(rawW.x, rawW.y, [drag.nodeId], 8 / view.zoom);
+      let px = rawW.x;
+      let py = rawW.y;
+      const isRotatedSingle = drag.isSingle && Math.abs(drag.singleRotationDeg) > 0.01;
+      if (isRotatedSingle) {
+        // Project cursor into the node's local unrotated frame
+        const ocx = (drag.origMinX + drag.origMaxX) * 0.5;
+        const ocy = (drag.origMinY + drag.origMaxY) * 0.5;
+        const rad = (-drag.singleRotationDeg * Math.PI) / 180;
+        const dx = rawW.x - ocx;
+        const dy = rawW.y - ocy;
+        px = ocx + dx * Math.cos(rad) - dy * Math.sin(rad);
+        py = ocy + dx * Math.sin(rad) + dy * Math.cos(rad);
+      } else {
+        const snapped = client.snapPoint(rawW.x, rawW.y, scene.selectedIds, 8 / view.zoom);
+        px = snapped.x;
+        py = snapped.y;
+      }
+
       let minX = drag.origMinX;
       let minY = drag.origMinY;
       let maxX = drag.origMaxX;
       let maxY = drag.origMaxY;
-      if (drag.handle.includes("w")) minX = Math.min(snapped.x, maxX - 4);
-      if (drag.handle.includes("e")) maxX = Math.max(snapped.x, minX + 4);
-      if (drag.handle.includes("n")) minY = Math.min(snapped.y, maxY - 4);
-      if (drag.handle.includes("s")) maxY = Math.max(snapped.y, minY + 4);
+      if (drag.handle.includes("w")) minX = Math.min(px, maxX - 4);
+      if (drag.handle.includes("e")) maxX = Math.max(px, minX + 4);
+      if (drag.handle.includes("n")) minY = Math.min(py, maxY - 4);
+      if (drag.handle.includes("s")) maxY = Math.max(py, minY + 4);
+
+      // Shift on corner handles preserves original aspect ratio
+      const isCorner = drag.handle.length === 2;
+      if (e.shiftKey && isCorner) {
+        const origW = Math.max(2, drag.origMaxX - drag.origMinX);
+        const origH = Math.max(2, drag.origMaxY - drag.origMinY);
+        const curW = Math.max(4, maxX - minX);
+        const curH = Math.max(4, maxY - minY);
+        const scale = Math.max(curW / origW, curH / origH);
+        const newW = origW * scale;
+        const newH = origH * scale;
+        if (drag.handle.includes("w")) {
+          minX = drag.origMaxX - newW;
+        } else {
+          maxX = drag.origMinX + newW;
+        }
+        if (drag.handle.includes("n")) {
+          minY = drag.origMaxY - newH;
+        } else {
+          maxY = drag.origMinY + newH;
+        }
+      }
+
       setScene(
-        client.dispatch({
-          cmd: "scale_node_bbox",
-          id: drag.nodeId,
-          x: minX,
-          y: minY,
-          w: maxX - minX,
-          h: maxY - minY,
-          recordUndo: false,
-        })
+        client.scaleSelectedFromBaseline(
+          drag.origMinX,
+          drag.origMinY,
+          drag.origMaxX,
+          drag.origMaxY,
+          minX,
+          minY,
+          maxX - minX,
+          maxY - minY
+        )
       );
+      return;
+    }
+
+    if (drag.kind === "rotate") {
+      const curAngleDeg =
+        (Math.atan2(rawW.y - drag.cy, rawW.x - drag.cx) * 180) / Math.PI;
+      let deltaDeg = curAngleDeg - drag.startAngleDeg;
+      let displayDeg = deltaDeg;
+      if (drag.origSingleRotDeg !== null) {
+        let finalDeg = drag.origSingleRotDeg + deltaDeg;
+        if (e.shiftKey) {
+          finalDeg = Math.round(finalDeg / 15) * 15;
+          deltaDeg = finalDeg - drag.origSingleRotDeg;
+        }
+        displayDeg = normalizeAngleDeg(finalDeg);
+      } else {
+        if (e.shiftKey) {
+          deltaDeg = Math.round(deltaDeg / 15) * 15;
+        }
+        displayDeg = normalizeAngleDeg(deltaDeg);
+      }
+      setRotateBadge({ x: rawW.x, y: rawW.y, deg: displayDeg });
+      setScene(client.rotateSelectedFromBaseline(deltaDeg, drag.cx, drag.cy));
       return;
     }
 
@@ -920,9 +1295,11 @@ export const App: React.FC = () => {
       drag.kind === "move" ||
       drag.kind === "endpoint" ||
       drag.kind === "resize" ||
+      drag.kind === "rotate" ||
       drag.kind === "bezier-handle"
     ) {
-      setScene(client.clearGuides());
+      setRotateBadge(null);
+      setScene(client.endTransaction());
     }
   };
 
@@ -936,11 +1313,26 @@ export const App: React.FC = () => {
     const hitId = client.hitTest(rawW.x, rawW.y, 7 / view.zoom);
     if (hitId !== null) {
       const target = scene.nodes.find((n) => n.id === hitId);
-      if (target?.kind === "richtext") {
+      if (!target) return;
+      const depth = getActiveGroupDepth(scene);
+      if (target.groupPath.length > depth) {
+        const next = client.enterGroup({ nodeId: target.id });
+        setScene(next);
+        const gname =
+          next.activeGroupId !== null
+            ? next.groupNames[String(next.activeGroupId)] ?? `グループ ${next.activeGroupId}`
+            : "";
+        setStatusMsg(`グループ「${gname}」を編集中（Esc または背景クリックで抜ける）`);
+        return;
+      }
+      if (target.kind === "richtext") {
         setEditingTextId(target.id);
-      } else if (target?.kind === "path") {
+      } else if (target.kind === "path") {
         setTool("node");
       }
+    } else if (scene.activeGroupId !== null) {
+      setScene(client.exitGroup(false));
+      setStatusMsg("グループ編集を終了しました");
     }
   };
 
@@ -969,7 +1361,40 @@ export const App: React.FC = () => {
     : null;
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          setIsDragHovering(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) {
+          setIsDragHovering(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragHovering(false);
+        const files = Array.from(e.dataTransfer?.files ?? []);
+        const svgFile = files.find(
+          (f) => f.name.toLowerCase().endsWith(".svg") || f.type === "image/svg+xml"
+        );
+        if (svgFile) {
+          void svgFile.text().then((txt) => {
+            resetCurrentFileHandle(svgFile.name);
+            loadImportedSvg(svgFile.name, txt);
+          });
+        }
+      }}
+    >
+      {isDragHovering && (
+        <div className="drop-overlay">
+          <div className="drop-overlay-card">SVG ファイルをドロップして開く</div>
+        </div>
+      )}
+
       {/* Top Action Bar */}
       <header className="topbar">
         <div className="brand">
@@ -983,11 +1408,25 @@ export const App: React.FC = () => {
           onChange={(e) => {
             const val = e.target.value;
             if (!val) return;
-            const next = client.loadTemplate(val);
+            let next = client.loadTemplate(val);
+            if (val === "blank" && savedDefaultPreamble !== null) {
+              next = client.dispatch({
+                cmd: "update_doc",
+                latexPreamble: savedDefaultPreamble,
+                recordUndo: false,
+              });
+            }
+            lastSavedSvgRef.current = client.exportSvg(true);
             setScene(next);
             resetCurrentFileHandle(`${val}.svg`);
             setFileName(`${val}.svg`);
-            setStatusMsg(`テンプレート「${val}」を読み込みました`);
+            setIsDirty(false);
+            fitViewport(next.doc.width, next.doc.height);
+            setStatusMsg(
+              val === "blank" && savedDefaultPreamble !== null
+                ? "新規白紙キャンバスを作成しました（規定 LaTeX マクロを適用済み）"
+                : `テンプレート「${val}」を読み込みました`
+            );
           }}
         >
           <option value="" disabled>
@@ -1023,7 +1462,7 @@ export const App: React.FC = () => {
           <option value="convex_lens">光学: 凸レンズと光軸</option>
         </select>
 
-        <button className="btn" onClick={() => void handleOpenFile()} title="SVGを開く (Cmd/Ctrl+O)">
+        <button className="btn" onClick={() => void handleOpenFile()} title="SVGを開く (Cmd/Ctrl+O) — ウィンドウへのD&Dも対応">
           開く
         </button>
         <button
@@ -1031,45 +1470,50 @@ export const App: React.FC = () => {
           onClick={() => void handleSaveSvg(true, false)}
           title="数式・部品データを保持したSVGとして保存 (Cmd/Ctrl+S)"
         >
+          {isDirty && <span className="dirty-dot" title="未保存の変更があります" />}
           保存 (.svg)
         </button>
         <button
           className="btn"
-          onClick={() => void handleSaveSvg(false, true)}
-          title="メタデータなしの純粋なSVGを書き出し"
-        >
-          プレーンSVG
-        </button>
-        <button
-          className="btn"
-          onClick={() => {
-            const svg = client.exportSvg(false);
-            void exportPngFromSvg(svg, scene.doc.width, scene.doc.height, 3);
-            setStatusMsg("高解像度 PNG (3x) を書き出しました");
-          }}
-        >
-          PNG出力
-        </button>
-        <button
-          className="btn"
-          title="LaTeX \\includegraphics 用の軽量ベクターPDFを直接書き出し"
-          onClick={() => {
-            const b64 = client.exportPdfBase64();
-            void saveDirectPdfFile(b64);
-            setStatusMsg("ベクター PDF (.pdf) を直接書き出しました");
-          }}
+          title="LaTeX \\includegraphics 用：Latin Modern 数式＋日本語を完全アウトライン化した物理サイズ PDF を保存"
+          onClick={() => void handleExportPdf()}
         >
           PDF保存
         </button>
         <button
           className="btn"
-          title="OS印刷エンジン経由で日本語フォント埋め込みベクターPDF出力"
+          title="数式・日本語をベクターパス化し、物理 mm 寸法で書き出した崩れない SVG"
+          onClick={() => void handleExportOutlinedSvg()}
+        >
+          アウトラインSVG
+        </button>
+        <button
+          className="btn"
+          title={`現在の図形＋余白(${exportPrefs.cropMarginPt}pt)に合わせてキャンバスを自動トリミング`}
+          onClick={() => handleFitCanvasToContent(exportPrefs.cropMarginPt * PX_PER_PT)}
+        >
+          ✂ 余白トリム
+        </button>
+        <button
+          className="btn"
           onClick={() => {
-            const svg = client.exportSvg(false);
-            exportVectorPdfPrint(svg, scene.doc.width, scene.doc.height);
+            const cropMarginPx = exportPrefs.autoCrop
+              ? exportPrefs.cropMarginPt * PX_PER_PT
+              : null;
+            const svg = client.exportSvg({
+              includeMetadata: false,
+              outlineText: true,
+              cropMarginPx,
+              physicalMm: false,
+            });
+            const m = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
+            const ew = m ? Number(m[1]) || scene.doc.width : scene.doc.width;
+            const eh = m ? Number(m[2]) || scene.doc.height : scene.doc.height;
+            void exportPngFromSvg(svg, ew, eh, 3);
+            setStatusMsg("高解像度 PNG (3x) を書き出しました");
           }}
         >
-          印刷PDF
+          PNG出力
         </button>
 
         <div className="divider-v" />
@@ -1190,6 +1634,7 @@ export const App: React.FC = () => {
         {/* Center Interactive Vector Canvas */}
         <main className="canvas-stage" ref={stageRef}>
           <svg
+            ref={svgRef}
             className="viewport-svg"
             onWheel={handleWheel}
             onPointerDown={onStagePointerDown}
@@ -1199,6 +1644,19 @@ export const App: React.FC = () => {
           >
             <g transform={`translate(${view.panX}, ${view.panY}) scale(${view.zoom})`}>
               <defs>
+                {scene.doc.background === "transparent" && (
+                  <pattern
+                    id="phi-transparent-checker"
+                    width={16}
+                    height={16}
+                    patternUnits="userSpaceOnUse"
+                  >
+                    <rect width={16} height={16} fill="#ffffff" />
+                    <rect width={8} height={8} fill="#e2e8f0" />
+                    <rect x={8} y={8} width={8} height={8} fill="#e2e8f0" />
+                  </pattern>
+                )}
+
                 {scene.doc.showGrid && (
                   <pattern
                     id="phi-editor-grid"
@@ -1274,7 +1732,11 @@ export const App: React.FC = () => {
                 y={0}
                 width={scene.doc.width}
                 height={scene.doc.height}
-                fill={scene.doc.background}
+                fill={
+                  scene.doc.background === "transparent"
+                    ? "url(#phi-transparent-checker)"
+                    : scene.doc.background
+                }
                 stroke="#64748b"
                 strokeWidth={1 / view.zoom}
               />
@@ -1314,10 +1776,15 @@ export const App: React.FC = () => {
                     ? `${style.strokeWidth * 4},${style.strokeWidth * 2},${style.strokeWidth},${style.strokeWidth * 2}`
                     : undefined;
 
+                const isDimmedByGroup =
+                  scene.activeGroupId !== null &&
+                  !node.groupPath.includes(scene.activeGroupId);
+                const effOpacity = isDimmedByGroup ? style.opacity * 0.32 : style.opacity;
+
                 return (
                   <g
                     key={node.id}
-                    opacity={style.opacity}
+                    opacity={effOpacity}
                     transform={
                       Math.abs(node.rotationDeg) > 0.01
                         ? `rotate(${node.rotationDeg} ${cx} ${cy})`
@@ -1366,8 +1833,8 @@ export const App: React.FC = () => {
                             fontWeight={g.bold ? 700 : 400}
                             fontFamily={
                               g.role === "math"
-                                ? "'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
-                                : "'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'STIX Two Text', serif"
+                                ? "'Latin Modern Roman', 'Latin Modern Math', 'STIX Two Math', 'Cambria Math', 'Times New Roman', serif"
+                                : "'Latin Modern Roman', 'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', 'STIX Two Text', serif"
                             }
                             xmlSpace="preserve"
                           >
@@ -1433,57 +1900,188 @@ export const App: React.FC = () => {
                 </g>
               )}
 
-              {/* Selection Bounding Boxes & Resize / Endpoint / Bezier Node Handles */}
-              {selectedNodes.map((node) => {
-                const b = node.render.bbox;
-                const pad = 3 / view.zoom;
-                return (
-                  <g key={`sel-${node.id}`}>
+              {/* Active Isolated Group Boundary */}
+              {scene.activeGroupId !== null &&
+                (() => {
+                  const gb = computeGroupBBox(scene, scene.activeGroupId);
+                  if (!gb) return null;
+                  const pad = 8 / view.zoom;
+                  return (
                     <rect
-                      x={b.minX - pad}
-                      y={b.minY - pad}
-                      width={Math.max(1, b.maxX - b.minX) + pad * 2}
-                      height={Math.max(1, b.maxY - b.minY) + pad * 2}
+                      x={gb.minX - pad}
+                      y={gb.minY - pad}
+                      width={Math.max(1, gb.maxX - gb.minX) + pad * 2}
+                      height={Math.max(1, gb.maxY - gb.minY) + pad * 2}
                       fill="none"
-                      stroke="#0284c7"
-                      strokeWidth={1.2 / view.zoom}
-                      strokeDasharray={`${4 / view.zoom},${3 / view.zoom}`}
+                      stroke="#8b5cf6"
+                      strokeWidth={1.3 / view.zoom}
+                      strokeDasharray={`${6 / view.zoom},${4 / view.zoom}`}
                       pointerEvents="none"
                     />
-                  </g>
-                );
-              })}
+                  );
+                })()}
 
-              {/* Single Selection Endpoint or 8-Handle Resize Gizmos */}
-              {tool === "select" && singleSelected && !singleSelected.locked && (
-                <SelectionGizmos
-                  node={singleSelected}
-                  zoom={view.zoom}
-                  onStartEndpoint={(which, e) => {
-                    e.stopPropagation();
-                    client.beginTransaction();
-                    dragRef.current = {
-                      kind: "endpoint",
-                      nodeId: singleSelected.id,
-                      which,
-                    };
-                  }}
-                  onStartResize={(handle, e) => {
-                    e.stopPropagation();
-                    client.beginTransaction();
-                    const b = singleSelected.render.bbox;
-                    dragRef.current = {
-                      kind: "resize",
-                      nodeId: singleSelected.id,
-                      handle,
-                      origMinX: b.minX,
-                      origMinY: b.minY,
-                      origMaxX: b.maxX,
-                      origMaxY: b.maxY,
-                    };
-                  }}
-                />
-              )}
+              {/* Selection Bounding Boxes & Resize / Rotate / Endpoint / Bezier Node Handles */}
+              {selectedNodes.length === 1 &&
+                (() => {
+                  const node = selectedNodes[0];
+                  const b = node.render.bbox;
+                  const cx = (b.minX + b.maxX) * 0.5;
+                  const cy = (b.minY + b.maxY) * 0.5;
+                  const pad = 3 / view.zoom;
+                  return (
+                    <g
+                      key={`sel-${node.id}`}
+                      transform={
+                        Math.abs(node.rotationDeg) > 0.01
+                          ? `rotate(${node.rotationDeg} ${cx} ${cy})`
+                          : undefined
+                      }
+                    >
+                      <rect
+                        x={b.minX - pad}
+                        y={b.minY - pad}
+                        width={Math.max(1, b.maxX - b.minX) + pad * 2}
+                        height={Math.max(1, b.maxY - b.minY) + pad * 2}
+                        fill="none"
+                        stroke="#0284c7"
+                        strokeWidth={1.2 / view.zoom}
+                        strokeDasharray={`${4 / view.zoom},${3 / view.zoom}`}
+                        pointerEvents="none"
+                      />
+                    </g>
+                  );
+                })()}
+
+              {selectedNodes.length >= 2 &&
+                (() => {
+                  const combined = computeNodesWorldBBox(selectedNodes);
+                  if (!combined) return null;
+                  const depth = getActiveGroupDepth(scene);
+                  const isSingleGroupSel = isSelectionSingleGroup(selectedNodes, depth);
+                  const strokeCol = isSingleGroupSel ? "#8b5cf6" : "#0284c7";
+                  const pad = 4 / view.zoom;
+                  return (
+                    <g pointerEvents="none">
+                      {selectedNodes.map((node) => {
+                        const b = node.render.bbox;
+                        const cx = (b.minX + b.maxX) * 0.5;
+                        const cy = (b.minY + b.maxY) * 0.5;
+                        return (
+                          <rect
+                            key={`sel-sub-${node.id}`}
+                            x={b.minX}
+                            y={b.minY}
+                            width={Math.max(1, b.maxX - b.minX)}
+                            height={Math.max(1, b.maxY - b.minY)}
+                            fill="none"
+                            stroke={strokeCol}
+                            strokeOpacity={0.35}
+                            strokeWidth={0.9 / view.zoom}
+                            transform={
+                              Math.abs(node.rotationDeg) > 0.01
+                                ? `rotate(${node.rotationDeg} ${cx} ${cy})`
+                                : undefined
+                            }
+                          />
+                        );
+                      })}
+                      <rect
+                        x={combined.minX - pad}
+                        y={combined.minY - pad}
+                        width={Math.max(1, combined.maxX - combined.minX) + pad * 2}
+                        height={Math.max(1, combined.maxY - combined.minY) + pad * 2}
+                        fill="none"
+                        stroke={strokeCol}
+                        strokeWidth={1.4 / view.zoom}
+                        strokeDasharray={
+                          isSingleGroupSel ? undefined : `${4 / view.zoom},${3 / view.zoom}`
+                        }
+                      />
+                    </g>
+                  );
+                })()}
+
+              {/* Single or Multi/Group Selection Gizmos (Endpoint / 8-Handle Resize / Rotation Handle) */}
+              {tool === "select" &&
+                selectedNodes.length > 0 &&
+                selectedNodes.some((n) => !n.locked) &&
+                (() => {
+                  const unlocked = selectedNodes.filter((n) => !n.locked);
+                  const isSingle = selectedNodes.length === 1 && unlocked.length === 1;
+                  const single = isSingle ? unlocked[0] : null;
+                  const gizmoBbox = single
+                    ? single.render.bbox
+                    : computeNodesWorldBBox(unlocked);
+                  if (!gizmoBbox) return null;
+                  const depth = getActiveGroupDepth(scene);
+                  const accent =
+                    !isSingle && isSelectionSingleGroup(selectedNodes, depth)
+                      ? "#8b5cf6"
+                      : "#0284c7";
+                  return (
+                    <SelectionGizmos
+                      singleNode={single}
+                      bbox={gizmoBbox}
+                      rotationDeg={single ? single.rotationDeg : 0}
+                      accentColor={accent}
+                      zoom={view.zoom}
+                      onStartEndpoint={(which, e) => {
+                        if (!single) return;
+                        e.stopPropagation();
+                        svgRef.current?.setPointerCapture(e.pointerId);
+                        client.beginTransaction();
+                        const anchorX = which === "p1" ? single.x2 ?? 0 : single.x1 ?? 0;
+                        const anchorY = which === "p1" ? single.y2 ?? 0 : single.y1 ?? 0;
+                        dragRef.current = {
+                          kind: "endpoint",
+                          nodeId: single.id,
+                          which,
+                          anchorX,
+                          anchorY,
+                        };
+                      }}
+                      onStartResize={(handle, e) => {
+                        e.stopPropagation();
+                        svgRef.current?.setPointerCapture(e.pointerId);
+                        client.beginTransaction();
+                        dragRef.current = {
+                          kind: "resize",
+                          isSingle,
+                          singleRotationDeg: single ? single.rotationDeg : 0,
+                          handle,
+                          origMinX: gizmoBbox.minX,
+                          origMinY: gizmoBbox.minY,
+                          origMaxX: gizmoBbox.maxX,
+                          origMaxY: gizmoBbox.maxY,
+                        };
+                      }}
+                      onStartRotate={(e) => {
+                        e.stopPropagation();
+                        svgRef.current?.setPointerCapture(e.pointerId);
+                        client.beginTransaction();
+                        const cx = (gizmoBbox.minX + gizmoBbox.maxX) * 0.5;
+                        const cy = (gizmoBbox.minY + gizmoBbox.maxY) * 0.5;
+                        const ptr = clientToWorld(e.clientX, e.clientY);
+                        const startAngleDeg =
+                          (Math.atan2(ptr.y - cy, ptr.x - cx) * 180) / Math.PI;
+                        const origSingleRotDeg = single ? single.rotationDeg : null;
+                        setRotateBadge({
+                          x: ptr.x,
+                          y: ptr.y,
+                          deg: origSingleRotDeg ?? 0,
+                        });
+                        dragRef.current = {
+                          kind: "rotate",
+                          cx,
+                          cy,
+                          startAngleDeg,
+                          origSingleRotDeg,
+                        };
+                      }}
+                    />
+                  );
+                })()}
 
               {/* Cubic Bezier Node Edit Handles (N tool) */}
               {tool === "node" &&
@@ -1646,8 +2244,59 @@ export const App: React.FC = () => {
                   pointerEvents="none"
                 />
               )}
+
+              {/* Live Rotation Angle Badge */}
+              {rotateBadge && (
+                <g
+                  pointerEvents="none"
+                  transform={`translate(${rotateBadge.x + 14 / view.zoom}, ${rotateBadge.y - 14 / view.zoom}) scale(${1 / view.zoom})`}
+                >
+                  <rect
+                    x={0}
+                    y={-18}
+                    width={52}
+                    height={22}
+                    rx={5}
+                    fill="rgba(15, 23, 42, 0.92)"
+                    stroke="#38bdf8"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={26}
+                    y={-3}
+                    textAnchor="middle"
+                    fill="#f8fafc"
+                    fontSize={11.5}
+                    fontFamily="SF Mono, Menlo, monospace"
+                  >
+                    {Math.round(rotateBadge.deg)}°
+                  </text>
+                </g>
+              )}
             </g>
           </svg>
+
+          {/* Active Group Isolation Banner */}
+          {scene.activeGroupId !== null && (
+            <div className="group-isolation-banner">
+              <span>
+                ▣ グループ「
+                {scene.groupNames[String(scene.activeGroupId)] ??
+                  `グループ ${scene.activeGroupId}`}
+                」を編集中
+              </span>
+              <button
+                className="btn btn-primary"
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                onClick={() => {
+                  setScene(client.exitGroup(false));
+                  setStatusMsg("グループ編集を終了しました");
+                }}
+              >
+                抜ける (Esc)
+              </button>
+            </div>
+          )}
 
           {/* Live Japanese IME + LaTeX Floating Math Overlay */}
           {editingTextNode && editorScreenPos && (
@@ -1685,6 +2334,37 @@ export const App: React.FC = () => {
         <InspectorPanel
           scene={scene}
           defaultStyle={defaultStyle}
+          displayUnit={displayUnit}
+          exportPrefs={exportPrefs}
+          savedDefaultPreamble={savedDefaultPreamble}
+          onChangeDisplayUnit={(unit) => {
+            setDisplayUnit(unit);
+            savePreferredUnit(unit);
+          }}
+          onChangeExportPrefs={(patch) => {
+            setExportPrefs((prev) => {
+              const next = { ...prev, ...patch };
+              saveExportPrefs(next);
+              return next;
+            });
+          }}
+          onFitCanvasToContent={(marginPx) => handleFitCanvasToContent(marginPx)}
+          onApplyCanvasPreset={(widthPx, heightPx, label) => {
+            const next = client.dispatch({
+              cmd: "update_doc",
+              width: widthPx,
+              height: heightPx,
+              recordUndo: true,
+            });
+            setScene(next);
+            fitViewport(next.doc.width, next.doc.height);
+            setStatusMsg(`キャンバスサイズを「${label}」に設定しました`);
+          }}
+          onSaveDefaultPreamble={(preamble) => {
+            saveDefaultPreamble(preamble);
+            setSavedDefaultPreamble(preamble);
+            setStatusMsg("現在の LaTeX マクロを新規作成時の規定値として保存しました");
+          }}
           onUpdateNode={(id, patch, recordUndo = true) =>
             setScene(client.dispatch({ cmd: "update_node", id, patch, recordUndo }))
           }
@@ -1699,7 +2379,28 @@ export const App: React.FC = () => {
           onUpdateDoc={(patch) =>
             setScene(client.dispatch({ cmd: "update_doc", ...patch, recordUndo: true }))
           }
-          onSelectIds={(ids) => setScene(client.dispatch({ cmd: "select", ids }))}
+          onSelectIds={(ids) => setScene(client.select(ids))}
+          onGroup={() => {
+            setScene(client.groupSelected());
+            setStatusMsg("選択オブジェクトをグループ化しました");
+          }}
+          onUngroup={() => {
+            setScene(client.ungroupSelected());
+            setStatusMsg("グループ化を解除しました");
+          }}
+          onEnterGroup={(groupId) => {
+            const next = client.enterGroup({ groupId });
+            setScene(next);
+            const gname = next.groupNames[String(groupId)] ?? `グループ ${groupId}`;
+            setStatusMsg(`グループ「${gname}」を編集中`);
+          }}
+          onExitGroup={() => {
+            setScene(client.exitGroup(false));
+            setStatusMsg("グループ編集を終了しました");
+          }}
+          onSetGroupProps={(groupId, patch) =>
+            setScene(client.setGroupProps(groupId, patch))
+          }
           onReorder={(dir) => setScene(client.dispatch({ cmd: "reorder_selected", dir }))}
           onAlign={(mode) => setScene(client.dispatch({ cmd: "align_selected", mode }))}
           onConvertToPath={() => {
@@ -1714,12 +2415,20 @@ export const App: React.FC = () => {
       {/* Bottom Status Bar */}
       <footer className="statusbar">
         <span>
-          {statusMsg} — ファイル: <strong>{getCurrentFileName() || fileName}</strong>{" "}
-          ({isTauriDesktop() ? "Desktop Native" : "Web Client Standalone"})
+          {statusMsg} — ファイル:{" "}
+          <strong>
+            {isDirty ? "● " : ""}
+            {getCurrentFileName() || fileName}
+          </strong>{" "}
+          ({isTauriDesktop() ? "macOS Native" : "Web Client"})
         </span>
         <span>
-          X: {Math.round(cursorWorld.x)} px, Y: {Math.round(cursorWorld.y)} px | オブジェクト:{" "}
-          {scene.nodes.length} | ダブルクリックで数式再編集 / Space+ドラッグで画面移動
+          キャンバス: {(scene.doc.width / PX_PER_MM).toFixed(1)}×
+          {(scene.doc.height / PX_PER_MM).toFixed(1)} mm (
+          {Math.round(scene.doc.width / PX_PER_PT)}×
+          {Math.round(scene.doc.height / PX_PER_PT)} pt) | X:{" "}
+          {Math.round(cursorWorld.x)}, Y: {Math.round(cursorWorld.y)} | 矢印:微調整 / ⌘G:グループ /
+          ⌥ドラッグ:複製
         </span>
       </footer>
     </div>
@@ -1727,39 +2436,53 @@ export const App: React.FC = () => {
 };
 
 interface SelectionGizmosProps {
-  node: SceneNode;
+  singleNode: SceneNode | null;
+  bbox: BBox;
+  rotationDeg: number;
+  accentColor: string;
   zoom: number;
   onStartEndpoint: (which: "p1" | "p2", e: React.PointerEvent) => void;
   onStartResize: (handle: string, e: React.PointerEvent) => void;
+  onStartRotate: (e: React.PointerEvent) => void;
 }
 
 const SelectionGizmos: React.FC<SelectionGizmosProps> = ({
-  node,
+  singleNode,
+  bbox,
+  rotationDeg,
+  accentColor,
   zoom,
   onStartEndpoint,
   onStartResize,
+  onStartRotate,
 }) => {
   const hs = 4.4 / zoom;
 
-  if (node.kind === "line" || node.kind === "spring" || node.kind === "wave") {
+  if (
+    singleNode &&
+    Math.abs(singleNode.rotationDeg) < 0.01 &&
+    (singleNode.kind === "line" ||
+      singleNode.kind === "spring" ||
+      singleNode.kind === "wave")
+  ) {
     return (
       <g>
         <circle
-          cx={node.x1 ?? 0}
-          cy={node.y1 ?? 0}
+          cx={singleNode.x1 ?? 0}
+          cy={singleNode.y1 ?? 0}
           r={hs * 1.15}
           fill="#ffffff"
-          stroke="#0284c7"
+          stroke={accentColor}
           strokeWidth={1.6 / zoom}
           style={{ cursor: "crosshair" }}
           onPointerDown={(e) => onStartEndpoint("p1", e)}
         />
         <circle
-          cx={node.x2 ?? 0}
-          cy={node.y2 ?? 0}
+          cx={singleNode.x2 ?? 0}
+          cy={singleNode.y2 ?? 0}
           r={hs * 1.15}
           fill="#ffffff"
-          stroke="#0284c7"
+          stroke={accentColor}
           strokeWidth={1.6 / zoom}
           style={{ cursor: "crosshair" }}
           onPointerDown={(e) => onStartEndpoint("p2", e)}
@@ -1768,22 +2491,50 @@ const SelectionGizmos: React.FC<SelectionGizmosProps> = ({
     );
   }
 
-  const b = node.render.bbox;
-  const mx = (b.minX + b.maxX) * 0.5;
-  const my = (b.minY + b.maxY) * 0.5;
+  const mx = (bbox.minX + bbox.maxX) * 0.5;
+  const my = (bbox.minY + bbox.maxY) * 0.5;
+  const rotStem = 22 / zoom;
+  const rotY = bbox.minY - rotStem;
   const handles: { id: string; x: number; y: number; cursor: string }[] = [
-    { id: "nw", x: b.minX, y: b.minY, cursor: "nwse-resize" },
-    { id: "n", x: mx, y: b.minY, cursor: "ns-resize" },
-    { id: "ne", x: b.maxX, y: b.minY, cursor: "nesw-resize" },
-    { id: "e", x: b.maxX, y: my, cursor: "ew-resize" },
-    { id: "se", x: b.maxX, y: b.maxY, cursor: "nwse-resize" },
-    { id: "s", x: mx, y: b.maxY, cursor: "ns-resize" },
-    { id: "sw", x: b.minX, y: b.maxY, cursor: "nesw-resize" },
-    { id: "w", x: b.minX, y: my, cursor: "ew-resize" },
+    { id: "nw", x: bbox.minX, y: bbox.minY, cursor: "nwse-resize" },
+    { id: "n", x: mx, y: bbox.minY, cursor: "ns-resize" },
+    { id: "ne", x: bbox.maxX, y: bbox.minY, cursor: "nesw-resize" },
+    { id: "e", x: bbox.maxX, y: my, cursor: "ew-resize" },
+    { id: "se", x: bbox.maxX, y: bbox.maxY, cursor: "nwse-resize" },
+    { id: "s", x: mx, y: bbox.maxY, cursor: "ns-resize" },
+    { id: "sw", x: bbox.minX, y: bbox.maxY, cursor: "nesw-resize" },
+    { id: "w", x: bbox.minX, y: my, cursor: "ew-resize" },
   ];
 
   return (
-    <g>
+    <g
+      transform={
+        Math.abs(rotationDeg) > 0.01 ? `rotate(${rotationDeg} ${mx} ${my})` : undefined
+      }
+    >
+      {/* Top-center rotation handle (lollipop stem + circular grabber) */}
+      <line
+        x1={mx}
+        y1={bbox.minY}
+        x2={mx}
+        y2={rotY}
+        stroke={accentColor}
+        strokeWidth={1.3 / zoom}
+        pointerEvents="none"
+      />
+      <circle
+        cx={mx}
+        cy={rotY}
+        r={5.2 / zoom}
+        fill="#ffffff"
+        stroke={accentColor}
+        strokeWidth={1.6 / zoom}
+        style={{ cursor: "grab" }}
+        onPointerDown={onStartRotate}
+      >
+        <title>ドラッグで回転（Shift で 15° 刻み）</title>
+      </circle>
+
       {handles.map((h) => (
         <rect
           key={h.id}
@@ -1792,7 +2543,7 @@ const SelectionGizmos: React.FC<SelectionGizmosProps> = ({
           width={hs * 2}
           height={hs * 2}
           fill="#ffffff"
-          stroke="#0284c7"
+          stroke={accentColor}
           strokeWidth={1.4 / zoom}
           style={{ cursor: h.cursor }}
           onPointerDown={(e) => onStartResize(h.id, e)}
@@ -1801,6 +2552,63 @@ const SelectionGizmos: React.FC<SelectionGizmosProps> = ({
     </g>
   );
 };
+
+function getActiveGroupDepth(scene: SceneState): number {
+  if (scene.activeGroupId === null) return 0;
+  for (const n of scene.nodes) {
+    const idx = n.groupPath.indexOf(scene.activeGroupId);
+    if (idx !== -1) return idx + 1;
+  }
+  return 0;
+}
+
+function getSelectionUnitIds(scene: SceneState, nodeId: number): number[] {
+  const depth = getActiveGroupDepth(scene);
+  const target = scene.nodes.find((n) => n.id === nodeId);
+  if (!target) return [nodeId];
+  const gid = target.groupPath[depth];
+  if (gid === undefined) return [nodeId];
+  return scene.nodes
+    .filter((n) => n.visible && !n.locked && n.groupPath[depth] === gid)
+    .map((n) => n.id);
+}
+
+function isSelectionSingleGroup(nodes: SceneNode[], depth: number): boolean {
+  if (nodes.length < 2) return false;
+  const gid = nodes[0].groupPath[depth];
+  if (gid === undefined) return false;
+  return nodes.every((n) => n.groupPath[depth] === gid);
+}
+
+function computeNodesWorldBBox(nodes: SceneNode[]): BBox | null {
+  if (nodes.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    const wb = n.render.worldBbox ?? n.render.bbox;
+    minX = Math.min(minX, wb.minX);
+    minY = Math.min(minY, wb.minY);
+    maxX = Math.max(maxX, wb.maxX);
+    maxY = Math.max(maxY, wb.maxY);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+function computeGroupBBox(scene: SceneState, groupId: number): BBox | null {
+  const members = scene.nodes.filter(
+    (n) => n.visible && n.groupPath.includes(groupId)
+  );
+  return computeNodesWorldBBox(members);
+}
+
+function normalizeAngleDeg(deg: number): number {
+  let a = deg % 360;
+  if (a > 180) a -= 360;
+  else if (a <= -180) a += 360;
+  return Math.abs(a) < 1e-3 ? 0 : a;
+}
 
 function buildDraftBezierSvg(pts: BezierPoint[], cursor: { x: number; y: number }): string {
   if (pts.length === 0) return "";

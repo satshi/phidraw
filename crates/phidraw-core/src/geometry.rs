@@ -1,6 +1,6 @@
 use std::f32::consts::PI;
 
-use phidraw_math::{layout_rich_text, MacroTable, RichTextLayout};
+use phidraw_math::{layout_rich_text_with_fonts, FontSet, MacroTable, RichTextLayout};
 
 use crate::model::{
     ArcMode, ArrowKind, BezierNodeMode, BezierPoint, Document, FillKind, Node, NodeKind,
@@ -56,6 +56,38 @@ impl BBox {
         }
     }
 
+    pub fn translated(self, dx: f32, dy: f32) -> Self {
+        Self {
+            min_x: self.min_x + dx,
+            min_y: self.min_y + dy,
+            max_x: self.max_x + dx,
+            max_y: self.max_y + dy,
+        }
+    }
+
+    pub fn rotated_aabb(self, rotation_deg: f32) -> Self {
+        if rotation_deg.abs() < 1e-3 {
+            return self;
+        }
+        let (cx, cy) = self.center();
+        let rad = rotation_deg * PI / 180.0;
+        let c = rad.cos();
+        let s = rad.sin();
+        let corners = [
+            (self.min_x, self.min_y),
+            (self.max_x, self.min_y),
+            (self.max_x, self.max_y),
+            (self.min_x, self.max_y),
+        ];
+        let mut rotated = [(0.0f32, 0.0f32); 4];
+        for (i, (x, y)) in corners.iter().enumerate() {
+            let dx = x - cx;
+            let dy = y - cy;
+            rotated[i] = (cx + dx * c - dy * s, cy + dx * s + dy * c);
+        }
+        Self::from_points(&rotated)
+    }
+
     pub fn from_points(pts: &[(f32, f32)]) -> Self {
         if pts.is_empty() {
             return Self::default();
@@ -107,6 +139,14 @@ pub struct SnapGuide {
 }
 
 pub fn render_node_geometry(node: &Node, macros: &MacroTable) -> RenderedGeometry {
+    render_node_geometry_with_fonts(node, macros, None)
+}
+
+pub fn render_node_geometry_with_fonts(
+    node: &Node,
+    macros: &MacroTable,
+    fonts: Option<&FontSet>,
+) -> RenderedGeometry {
     match &node.kind {
         NodeKind::Rect { x, y, w, h, rx } => {
             let x0 = x.min(x + w);
@@ -332,7 +372,7 @@ pub fn render_node_geometry(node: &Node, macros: &MacroTable) -> RenderedGeometr
             font_size,
             ..
         } => {
-            let layout = layout_rich_text(source, *font_size, macros);
+            let layout = layout_rich_text_with_fonts(source, *font_size, macros, fonts);
             let w = layout.width.max(*font_size * 0.6);
             let h = layout.height.max(*font_size);
             let bbox = BBox {
@@ -843,6 +883,54 @@ fn dist_point_to_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -
     ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
 }
 
+pub fn node_world_bbox(node: &Node, geom: &RenderedGeometry) -> BBox {
+    geom.bbox.rotated_aabb(node.rotation_deg)
+}
+
+/// Computes the tight visual bounding box across all visible nodes (or a selected subset),
+/// accounting for rotation, stroke half-width, and arrow tips.
+pub fn compute_content_bbox(
+    doc: &Document,
+    selected_only: Option<&[u64]>,
+    macros: &MacroTable,
+    fonts: Option<&FontSet>,
+) -> Option<BBox> {
+    let mut total: Option<BBox> = None;
+    for node in &doc.nodes {
+        if !node.visible {
+            continue;
+        }
+        if let Some(sel) = selected_only {
+            if !sel.contains(&node.id) {
+                continue;
+            }
+        }
+        let geom = render_node_geometry_with_fonts(node, macros, fonts);
+        let mut wb = node_world_bbox(node, &geom);
+        let pad = if matches!(node.kind, NodeKind::RichText { .. }) {
+            2.0
+        } else {
+            let sw = if node.style.stroke_enabled {
+                node.style.stroke_width * 0.65
+            } else {
+                0.0
+            };
+            let arrow_pad = if !geom.arrows.is_empty() {
+                (node.style.stroke_width * 3.0).max(5.0)
+            } else {
+                0.0
+            };
+            sw.max(arrow_pad)
+        };
+        wb = wb.expand(pad);
+        total = Some(match total {
+            Some(t) => t.union(wb),
+            None => wb,
+        });
+    }
+    total
+}
+
 /// Computes smart object snapping + grid snapping, returning snapped `(x, y)` and visual guides.
 pub fn compute_snap(
     doc: &Document,
@@ -860,19 +948,23 @@ pub fn compute_snap(
     let mut x_lines: Vec<(f32, f32)> = Vec::new(); // (x, ref_y)
     let mut y_lines: Vec<(f32, f32)> = Vec::new(); // (y, ref_x)
 
+    x_lines.push((doc.width * 0.5, doc.height * 0.5));
+    y_lines.push((doc.height * 0.5, doc.width * 0.5));
+
     for node in &doc.nodes {
         if !node.visible || exclude_ids.contains(&node.id) {
             continue;
         }
         let geom = render_node_geometry(node, macros);
-        let (cx, cy) = geom.bbox.center();
+        let wb = node_world_bbox(node, &geom);
+        let (cx, cy) = wb.center();
         point_targets.push((cx, cy, "center"));
         x_lines.push((cx, cy));
-        x_lines.push((geom.bbox.min_x, cy));
-        x_lines.push((geom.bbox.max_x, cy));
+        x_lines.push((wb.min_x, cy));
+        x_lines.push((wb.max_x, cy));
         y_lines.push((cy, cx));
-        y_lines.push((geom.bbox.min_y, cx));
-        y_lines.push((geom.bbox.max_y, cx));
+        y_lines.push((wb.min_y, cx));
+        y_lines.push((wb.max_y, cx));
 
         match &node.kind {
             NodeKind::Line { x1, y1, x2, y2 }
@@ -1002,6 +1094,221 @@ pub fn compute_snap(
     }
 
     (out_x, out_y, guides)
+}
+
+/// Computes object-based smart snapping for a moving selection's bounding box (edges, center,
+/// optional RichText baseline, and optional line/spring/wave endpoints), returning `(snap_dx, snap_dy, guides)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_snap_bbox(
+    doc: &Document,
+    moving_bbox: BBox,
+    moving_baseline_y: Option<f32>,
+    moving_endpoints: &[(f32, f32)],
+    exclude_ids: &[u64],
+    threshold: f32,
+    lock_x: bool,
+    lock_y: bool,
+    macros: &MacroTable,
+) -> (f32, f32, Vec<SnapGuide>) {
+    if !doc.snap_enabled || (lock_x && lock_y) {
+        return (0.0, 0.0, Vec::new());
+    }
+
+    let mut point_targets: Vec<(f32, f32, &'static str)> = Vec::new();
+    // (coord, span_min, span_max, label)
+    let mut x_targets: Vec<(f32, f32, f32, &'static str)> = Vec::new();
+    let mut y_targets: Vec<(f32, f32, f32, &'static str)> = Vec::new();
+
+    // Canvas center guides
+    x_targets.push((doc.width * 0.5, 0.0, doc.height, "canvas-center"));
+    y_targets.push((doc.height * 0.5, 0.0, doc.width, "canvas-center"));
+
+    for node in &doc.nodes {
+        if !node.visible || exclude_ids.contains(&node.id) {
+            continue;
+        }
+        let geom = render_node_geometry(node, macros);
+        let wb = node_world_bbox(node, &geom);
+        let (cx, cy) = wb.center();
+        x_targets.push((wb.min_x, wb.min_y, wb.max_y, "edge"));
+        x_targets.push((cx, wb.min_y, wb.max_y, "center"));
+        x_targets.push((wb.max_x, wb.min_y, wb.max_y, "edge"));
+        y_targets.push((wb.min_y, wb.min_x, wb.max_x, "edge"));
+        y_targets.push((cy, wb.min_x, wb.max_x, "center"));
+        y_targets.push((wb.max_y, wb.min_x, wb.max_x, "edge"));
+
+        if !moving_endpoints.is_empty() && !lock_x && !lock_y {
+            point_targets.push((cx, cy, "center"));
+            match &node.kind {
+                NodeKind::Line { x1, y1, x2, y2 }
+                | NodeKind::Spring { x1, y1, x2, y2, .. }
+                | NodeKind::Wave { x1, y1, x2, y2, .. } => {
+                    point_targets.push((*x1, *y1, "endpoint"));
+                    point_targets.push((*x2, *y2, "endpoint"));
+                    point_targets.push(((*x1 + *x2) * 0.5, (*y1 + *y2) * 0.5, "midpoint"));
+                }
+                NodeKind::Rect { x, y, w, h, .. } if node.rotation_deg.abs() < 1e-3 => {
+                    point_targets.push((*x, *y, "corner"));
+                    point_targets.push((*x + *w, *y, "corner"));
+                    point_targets.push((*x + *w, *y + *h, "corner"));
+                    point_targets.push((*x, *y + *h, "corner"));
+                }
+                NodeKind::Ellipse { cx, cy, rx, ry } if node.rotation_deg.abs() < 1e-3 => {
+                    point_targets.push((*cx + *rx, *cy, "quadrant"));
+                    point_targets.push((*cx - *rx, *cy, "quadrant"));
+                    point_targets.push((*cx, *cy + *ry, "quadrant"));
+                    point_targets.push((*cx, *cy - *ry, "quadrant"));
+                }
+                NodeKind::Path { points, .. } if node.rotation_deg.abs() < 1e-3 => {
+                    for p in points {
+                        point_targets.push((p.x, p.y, "node"));
+                    }
+                }
+                NodeKind::Arc { .. } => {
+                    if let Some(&first) = geom.polyline.first() {
+                        point_targets.push((first.0, first.1, "endpoint"));
+                    }
+                    if let Some(&last) = geom.polyline.last() {
+                        point_targets.push((last.0, last.1, "endpoint"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let NodeKind::RichText { y, .. } = &node.kind {
+            if node.rotation_deg.abs() < 1e-3 {
+                if let Some(ref tl) = geom.text_layout {
+                    let base_y = *y + tl.first_baseline_y;
+                    y_targets.push((base_y, wb.min_x, wb.max_x, "baseline"));
+                }
+            }
+        }
+    }
+
+    // 1. Endpoint-to-point snap when dragging a single 2-point primitive (Line / Spring / Wave)
+    if !moving_endpoints.is_empty() && !lock_x && !lock_y {
+        let mut best_ep: Option<(f32, f32, f32, f32, f32, &'static str)> = None;
+        for &(ex, ey) in moving_endpoints {
+            for &(tx, ty, label) in &point_targets {
+                let d = ((tx - ex).powi(2) + (ty - ey).powi(2)).sqrt();
+                if d <= threshold && best_ep.map(|b| d < b.4).unwrap_or(true) {
+                    best_ep = Some((tx - ex, ty - ey, tx, ty, d, label));
+                }
+            }
+        }
+        if let Some((dx, dy, sx, sy, _, label)) = best_ep {
+            return (
+                dx,
+                dy,
+                vec![SnapGuide {
+                    kind: "point",
+                    x1: sx,
+                    y1: sy,
+                    x2: sx,
+                    y2: sy,
+                    label,
+                }],
+            );
+        }
+    }
+
+    let (mcx, mcy) = moving_bbox.center();
+    let moving_xs = [moving_bbox.min_x, mcx, moving_bbox.max_x];
+    let mut moving_ys = vec![moving_bbox.min_y, mcy, moving_bbox.max_y];
+    if let Some(by) = moving_baseline_y {
+        moving_ys.push(by);
+    }
+
+    let mut snap_dx = 0.0f32;
+    let mut snap_dy = 0.0f32;
+    let mut guides = Vec::new();
+    let mut snapped_x = false;
+    let mut snapped_y = false;
+
+    // 2. X-axis edge/center alignment
+    if !lock_x {
+        let mut best_x: Option<(f32, f32, f32, f32, f32, &'static str)> = None;
+        for &mx in &moving_xs {
+            for &(tx, span_y0, span_y1, label) in &x_targets {
+                let dist = (tx - mx).abs();
+                if dist <= threshold && best_x.map(|b| dist < b.4).unwrap_or(true) {
+                    best_x = Some((tx - mx, tx, span_y0, span_y1, dist, label));
+                }
+            }
+        }
+        if let Some((dx, tx, sy0, sy1, _, label)) = best_x {
+            snap_dx = dx;
+            snapped_x = true;
+            guides.push(SnapGuide {
+                kind: "line-x",
+                x1: tx,
+                y1: sy0.min(moving_bbox.min_y) - 18.0,
+                x2: tx,
+                y2: sy1.max(moving_bbox.max_y) + 18.0,
+                label,
+            });
+        }
+    }
+
+    // 3. Y-axis edge/center/baseline alignment
+    if !lock_y {
+        let mut best_y: Option<(f32, f32, f32, f32, f32, &'static str)> = None;
+        for &my in &moving_ys {
+            for &(ty, span_x0, span_x1, label) in &y_targets {
+                let dist = (ty - my).abs();
+                if dist <= threshold && best_y.map(|b| dist < b.4).unwrap_or(true) {
+                    best_y = Some((ty - my, ty, span_x0, span_x1, dist, label));
+                }
+            }
+        }
+        if let Some((dy, ty, sx0, sx1, _, label)) = best_y {
+            snap_dy = dy;
+            snapped_y = true;
+            guides.push(SnapGuide {
+                kind: "line-y",
+                x1: sx0.min(moving_bbox.min_x + snap_dx) - 18.0,
+                y1: ty,
+                x2: sx1.max(moving_bbox.max_x + snap_dx) + 18.0,
+                y2: ty,
+                label,
+            });
+        }
+    }
+
+    // Also update X guide Y-extents if Y snapped
+    if snapped_x && snapped_y {
+        for g in &mut guides {
+            if g.kind == "line-x" {
+                g.y1 = g.y1.min(moving_bbox.min_y + snap_dy - 18.0);
+                g.y2 = g.y2.max(moving_bbox.max_y + snap_dy + 18.0);
+            }
+        }
+    }
+
+    // 4. Grid fallback on unsnapped, unlocked axes (prefer closer of min edge or center)
+    if doc.grid_size >= 2.0 {
+        let g = doc.grid_size;
+        let grid_thresh = threshold * 0.6;
+        if !lock_x && !snapped_x {
+            let d_min = (moving_bbox.min_x / g).round() * g - moving_bbox.min_x;
+            let d_ctr = (mcx / g).round() * g - mcx;
+            let best = if d_min.abs() <= d_ctr.abs() { d_min } else { d_ctr };
+            if best.abs() <= grid_thresh {
+                snap_dx = best;
+            }
+        }
+        if !lock_y && !snapped_y {
+            let d_min = (moving_bbox.min_y / g).round() * g - moving_bbox.min_y;
+            let d_ctr = (mcy / g).round() * g - mcy;
+            let best = if d_min.abs() <= d_ctr.abs() { d_min } else { d_ctr };
+            if best.abs() <= grid_thresh {
+                snap_dy = best;
+            }
+        }
+    }
+
+    (snap_dx, snap_dy, guides)
 }
 
 /// Converts any parametric geometric node into an editable cubic Bézier `NodeKind::Path`.

@@ -87,6 +87,7 @@ export interface NodeRenderData {
   mainPath: string | null;
   arrows: ArrowPrimitive[];
   bbox: BBox;
+  worldBbox: BBox;
   textLayout: RichTextLayout | null;
 }
 
@@ -94,6 +95,7 @@ export interface SceneNode {
   id: number;
   name: string;
   layer: string;
+  groupPath: number[];
   visible: boolean;
   locked: boolean;
   rotationDeg: number;
@@ -148,11 +150,20 @@ export interface DocSettings {
   latexPreamble: string;
 }
 
+export type DisplayUnit = "mm" | "pt" | "px";
+
+export interface ExportPrefs {
+  autoCrop: boolean;
+  cropMarginPt: number;
+}
+
 export interface SceneState {
   ok: boolean;
   canUndo: boolean;
   canRedo: boolean;
   selectedIds: number[];
+  activeGroupId: number | null;
+  groupNames: Record<string, string>;
   guides: SnapGuide[];
   doc: DocSettings;
   nodes: SceneNode[];

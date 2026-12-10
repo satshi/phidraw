@@ -9,6 +9,7 @@ fn add(doc: &mut Document, name: &str, style: ShapeStyle, kind: NodeKind) -> u64
         id,
         name: name.to_string(),
         layer: "Layer 1".to_string(),
+        group_path: Vec::new(),
         visible: true,
         locked: false,
         rotation_deg: 0.0,
@@ -278,5 +279,26 @@ pub fn insert_component(doc: &mut Document, preset: &str, cx: f32, cy: f32) -> V
 
         _ => {}
     }
+
+    if ids.len() >= 2 {
+        let gid = doc.alloc_id();
+        let group_label = match preset {
+            "axes_2d" => "2D座標軸",
+            "axes_3d" => "3D座標軸",
+            "light_cone" => "ミンコフスキー光円錐",
+            "feynman_loop" => "1ループ自己エネルギー",
+            "potential_well" => "井戸型ポテンシャル",
+            "convex_lens" => "凸レンズと光軸",
+            "torus" => "トーラス T²",
+            _ => "パーツグループ",
+        };
+        doc.set_group_name(gid, group_label.to_string());
+        for node in &mut doc.nodes {
+            if ids.contains(&node.id) {
+                node.group_path.push(gid);
+            }
+        }
+    }
+
     ids
 }

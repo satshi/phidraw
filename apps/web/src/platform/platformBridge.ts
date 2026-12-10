@@ -1,4 +1,8 @@
 // Unified Platform Bridge for Web Browser (PWA / Static Web) and Tauri v2 Native Desktop (macOS / Windows / Linux)
+import { DisplayUnit, ExportPrefs } from "../types";
+
+export const PX_PER_PT = 96 / 72; // 1.3333...
+export const PX_PER_MM = 96 / 25.4; // 3.7795275...
 
 declare global {
   interface Window {
@@ -86,6 +90,27 @@ export async function openSvgFile(): Promise<{ name: string; content: string } |
     };
     input.click();
   });
+}
+
+export async function openSvgFromNativePath(
+  path: string
+): Promise<{ name: string; content: string } | null> {
+  if (!isTauriDesktop() || !window.__TAURI_INTERNALS__) return null;
+  try {
+    const res = await window.__TAURI_INTERNALS__.invoke<{
+      path: string;
+      name: string;
+      content: string;
+    }>("read_svg_path", { path });
+    if (res) {
+      activeDesktopPath = res.path;
+      currentFileName = res.name;
+      return { name: res.name, content: res.content };
+    }
+  } catch {
+    // ignore read failure
+  }
+  return null;
 }
 
 export async function saveSvgFile(
@@ -217,6 +242,69 @@ export async function saveDirectPdfFile(base64Pdf: string): Promise<void> {
   triggerBlobDownload(new Blob([bytes], { type: "application/pdf" }), pdfName);
 }
 
+export async function exportPublicationPdf(
+  roundtripSvg: string,
+  cropMarginPx: number | null,
+  fallbackBase64Pdf: () => string
+): Promise<string | null> {
+  const pdfName = (currentFileName || "diagram.svg").replace(/\.svg$/i, "") + ".pdf";
+  if (isTauriDesktop() && window.__TAURI_INTERNALS__) {
+    try {
+      const saved = await window.__TAURI_INTERNALS__.invoke<string | null>(
+        "export_native_pdf",
+        {
+          roundtripSvg,
+          cropMarginPx,
+          ptPerPx: 0.75,
+          suggestedName: pdfName,
+        }
+      );
+      return saved;
+    } catch {
+      // Fallback to WASM PDF below
+    }
+  }
+  await saveDirectPdfFile(fallbackBase64Pdf());
+  return pdfName;
+}
+
+export async function exportOutlinedSvgFile(
+  roundtripSvg: string,
+  cropMarginPx: number | null,
+  physicalMm: boolean,
+  fallbackOutlinedSvg: () => string
+): Promise<string | null> {
+  const outName =
+    (currentFileName || "diagram.svg").replace(/\.svg$/i, "") + ".outlined.svg";
+  if (isTauriDesktop() && window.__TAURI_INTERNALS__) {
+    try {
+      const saved = await window.__TAURI_INTERNALS__.invoke<string | null>(
+        "export_native_outlined_svg",
+        {
+          roundtripSvg,
+          cropMarginPx,
+          physicalMm,
+          suggestedName: outName,
+        }
+      );
+      return saved;
+    } catch {
+      // Fallback to WASM SVG below
+    }
+  }
+  return saveSvgFile(fallbackOutlinedSvg(), { saveAs: true, suggestedName: outName });
+}
+
+export function syncWindowState(fileName: string, dirty: boolean): void {
+  const title = `${dirty ? "● " : ""}${fileName} — PhiDraw`;
+  document.title = title;
+  if (isTauriDesktop() && window.__TAURI_INTERNALS__) {
+    void window.__TAURI_INTERNALS__
+      .invoke("set_window_state", { title, dirty })
+      .catch(() => {});
+  }
+}
+
 export function exportVectorPdfPrint(svgContent: string, width: number, height: number): void {
   const iframe = document.createElement("iframe");
   iframe.style.position = "fixed";
@@ -271,6 +359,9 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
 }
 
 const AUTOSAVE_KEY = "phidraw.autosave.v1";
+const DEFAULT_PREAMBLE_KEY = "phidraw.defaultPreamble.v1";
+const UNIT_KEY = "phidraw.unit.v1";
+const EXPORT_PREFS_KEY = "phidraw.exportPrefs.v1";
 
 export function saveAutosaveSvg(svg: string): void {
   try {
@@ -286,4 +377,65 @@ export function loadAutosaveSvg(): string | null {
   } catch {
     return null;
   }
+}
+
+export function saveDefaultPreamble(preamble: string): void {
+  try {
+    localStorage.setItem(DEFAULT_PREAMBLE_KEY, preamble);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadDefaultPreamble(): string | null {
+  try {
+    return localStorage.getItem(DEFAULT_PREAMBLE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function savePreferredUnit(unit: DisplayUnit): void {
+  try {
+    localStorage.setItem(UNIT_KEY, unit);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadPreferredUnit(): DisplayUnit {
+  try {
+    const v = localStorage.getItem(UNIT_KEY);
+    if (v === "mm" || v === "pt" || v === "px") return v;
+  } catch {
+    // ignore
+  }
+  return "mm";
+}
+
+export function saveExportPrefs(prefs: ExportPrefs): void {
+  try {
+    localStorage.setItem(EXPORT_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadExportPrefs(): ExportPrefs {
+  try {
+    const raw = localStorage.getItem(EXPORT_PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ExportPrefs>;
+      return {
+        autoCrop: typeof parsed.autoCrop === "boolean" ? parsed.autoCrop : true,
+        cropMarginPt:
+          typeof parsed.cropMarginPt === "number" && Number.isFinite(parsed.cropMarginPt)
+            ? Math.max(0, Math.min(80, parsed.cropMarginPt))
+            : 6,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { autoCrop: true, cropMarginPt: 6 };
 }

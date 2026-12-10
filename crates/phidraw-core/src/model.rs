@@ -428,6 +428,8 @@ pub struct Node {
     pub id: u64,
     pub name: String,
     pub layer: String,
+    /// Outermost-to-innermost group IDs containing this node (empty = top-level).
+    pub group_path: Vec<u64>,
     pub visible: bool,
     pub locked: bool,
     pub rotation_deg: f32,
@@ -445,6 +447,7 @@ pub struct Document {
     pub snap_enabled: bool,
     pub latex_preamble: String,
     pub nodes: Vec<Node>,
+    pub group_names: Vec<(u64, String)>,
     pub next_id: u64,
 }
 
@@ -459,6 +462,7 @@ impl Default for Document {
             snap_enabled: true,
             latex_preamble: "\\newcommand{\\Hilb}{\\mathcal{H}}\n\\newcommand{\\Lag}{\\mathcal{L}}".to_string(),
             nodes: Vec::new(),
+            group_names: Vec::new(),
             next_id: 1,
         }
     }
@@ -469,5 +473,55 @@ impl Document {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    pub fn set_group_name(&mut self, gid: u64, name: String) {
+        if let Some((_, existing)) = self.group_names.iter_mut().find(|(id, _)| *id == gid) {
+            *existing = name;
+        } else {
+            self.group_names.push((gid, name));
+        }
+    }
+
+    pub fn get_group_name(&self, gid: u64) -> Option<&str> {
+        self.group_names
+            .iter()
+            .find(|(id, _)| *id == gid)
+            .map(|(_, s)| s.as_str())
+    }
+
+    /// Removes any group IDs that have fewer than 2 remaining member nodes.
+    pub fn prune_empty_or_singleton_groups(&mut self) {
+        loop {
+            let mut counts: Vec<(u64, usize)> = Vec::new();
+            for node in &self.nodes {
+                for &gid in &node.group_path {
+                    if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == gid) {
+                        entry.1 += 1;
+                    } else {
+                        counts.push((gid, 1));
+                    }
+                }
+            }
+            let to_remove: Vec<u64> = counts
+                .into_iter()
+                .filter(|(_, c)| *c < 2)
+                .map(|(id, _)| id)
+                .collect();
+            if to_remove.is_empty() {
+                break;
+            }
+            for node in &mut self.nodes {
+                node.group_path.retain(|gid| !to_remove.contains(gid));
+            }
+            self.group_names.retain(|(id, _)| !to_remove.contains(id));
+        }
+        // Also prune orphaned group_names with 0 members
+        let active_gids: Vec<u64> = self
+            .nodes
+            .iter()
+            .flat_map(|n| n.group_path.iter().copied())
+            .collect();
+        self.group_names.retain(|(id, _)| active_gids.contains(id));
     }
 }
