@@ -78,13 +78,14 @@ jobs:
           if [ "${{ matrix.platform }}" = "macos-latest" ]; then
             find apps/desktop/src-tauri/target/release/bundle/dmg -name "*.dmg" -exec cp {} release-assets/ \; || true
             if [ -d "apps/desktop/src-tauri/target/release/bundle/macos/PhiDraw.app" ]; then
-              (cd apps/desktop/src-tauri/target/release/bundle/macos && zip -ry "../../../../../../release-assets/PhiDraw-macos.app.zip" PhiDraw.app)
+              (cd apps/desktop/src-tauri/target/release/bundle/macos && zip -ry "$GITHUB_WORKSPACE/release-assets/PhiDraw-macos.app.zip" PhiDraw.app)
             fi
           fi
           if [ "${{ matrix.platform }}" = "ubuntu-22.04" ]; then
-            find apps/desktop/src-tauri/target/release/bundle/appimage -name "*.AppImage" -exec cp {} release-assets/ \; || true
+            # linuxdeploy*.AppImage（Tauri がビルドに使う道具）を拾わないよう PhiDraw_ に限定
+            find apps/desktop/src-tauri/target/release/bundle/appimage -maxdepth 1 -name "PhiDraw_*.AppImage" -exec cp {} release-assets/ \; || true
             find apps/desktop/src-tauri/target/release/bundle/deb -name "*.deb" -exec cp {} release-assets/ \; || true
-            (cd apps/web/dist && zip -r ../../../release-assets/phidraw-web-dist.zip .)
+            (cd apps/web/dist && zip -r "$GITHUB_WORKSPACE/release-assets/phidraw-web-dist.zip" .)
           fi
           ls -lh release-assets
 
